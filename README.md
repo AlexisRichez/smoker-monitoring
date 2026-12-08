@@ -213,7 +213,7 @@ The dashboard is available through either connection:
 | Configuration access point | `http://192.168.4.1` |
 | Home Wi-Fi network | `http://smoker.local` or the ESP8266 IP address assigned by the router |
  
-The `fumoir.local` address requires mDNS support on the client device and a functioning local network.
+The `smoker.local` address requires mDNS support on the client device and a functioning local network.
  
 The dashboard provides:
  
@@ -263,11 +263,11 @@ The following libraries are included with the ESP8266 Arduino Core:
 ### First startup
  
 1. Power on the NodeMCU.
-2. Connect a smartphone or computer to the `FUMOIR_CONFIG` Wi-Fi network.
+2. Connect a smartphone or computer to the `HOTSPOT_SMOKER` Wi-Fi network.
 3. Open `http://192.168.4.1/wifi`.
 4. Enter your home Wi-Fi credentials and save them.
 5. The ESP8266 attempts to connect to the configured network.
-6. Access the dashboard through `http://192.168.4.1` or, when connected to the home network, `http://fumoir.local` if mDNS is supported.
+6. Access the dashboard through `http://192.168.4.1` or, when connected to the home network, `http://smoker.local` if mDNS is supported.
 7. Check in the technical details that the DHT22 reports valid enclosure temperature and humidity values.
 8. Allow the initial 24-hour conditioning period to complete.
 9. Start the smoker under normal operating conditions.
@@ -347,7 +347,7 @@ const unsigned long DHT_INTERVAL_MS = 2000UL;
 The configuration access point credentials are defined in the firmware:
  
 ```cpp
-const char* AP_SSID = "FUMOIR_CONFIG";
+const char* AP_SSID = "HOTSPOT_SMOKER";
 const char* AP_PASSWORD = "Fumage2026";
 ```
  
