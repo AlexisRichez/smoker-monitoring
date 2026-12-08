@@ -183,16 +183,16 @@ This provides two ways to access the system:
  
 | Setting | Value |
 |---|---|
-| SSID | `FUMOIR_CONFIG` |
-| Password | `Fumage2026` |
+| SSID | `HOTSPOT_SMOKER` |
+| Password | `Smoker2026` |
 | Configuration URL | `http://192.168.4.1/wifi` |
 | Dashboard URL | `http://192.168.4.1` |
  
-Connect a smartphone, tablet or computer to the `FUMOIR_CONFIG` network and open the configuration page.
+Connect a smartphone, tablet or computer to the `HOTSPOT_SMOKER` network and open the configuration page.
  
 ### Configuring the home Wi-Fi network
  
-1. Connect to the `FUMOIR_CONFIG` access point.
+1. Connect to the `HOTSPOT_SMOKER` access point.
 2. Open `http://192.168.4.1/wifi` in a browser.
 3. Enter your home Wi-Fi network name (SSID).
 4. Enter your home Wi-Fi password.
@@ -211,7 +211,7 @@ The dashboard is available through either connection:
 | Connection | URL |
 |---|---|
 | Configuration access point | `http://192.168.4.1` |
-| Home Wi-Fi network | `http://fumoir.local` or the ESP8266 IP address assigned by the router |
+| Home Wi-Fi network | `http://smoker.local` or the ESP8266 IP address assigned by the router |
  
 The `fumoir.local` address requires mDNS support on the client device and a functioning local network.
  
