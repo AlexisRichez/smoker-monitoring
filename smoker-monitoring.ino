@@ -1,10 +1,10 @@
-
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 #include <ESP8266mDNS.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <DHT.h>
 #include <EEPROM.h>
 #include <math.h>
 
@@ -32,6 +32,7 @@ const unsigned long WIFI_RETRY_INTERVAL_MS = 15000UL;
 #define PIN_LED_CALIB     D2
 #define PIN_LED_SMOKE     D5
 #define PIN_LED_FAULT     D6
+#define PIN_DHT22         D7
 #define PIN_MQ2           A0
 
 #define LED_ON  HIGH
@@ -45,6 +46,8 @@ ESP8266WebServer server(80);
 
 OneWire oneWire(PIN_DS18B20);
 DallasTemperature ds18b20(&oneWire);
+
+DHT dht(PIN_DHT22, DHT22);
 
 // ============================================================
 // 4. PARAMETRES DU SYSTEME
@@ -69,6 +72,7 @@ const unsigned long EEPROM_SAVE_INTERVAL_MS = 300000UL;
 const unsigned long DS18B20_INTERVAL_MS = 2000UL;
 const unsigned long DS18B20_CONVERSION_MS = 750UL;
 const unsigned long MQ2_INTERVAL_MS = 500UL;
+const unsigned long DHT_INTERVAL_MS = 2000UL;
 
 const unsigned long SERIAL_INTERVAL_MS = 1000UL;
 const unsigned long LED_BLINK_INTERVAL_MS = 500UL;
@@ -121,6 +125,12 @@ SystemState systemState = INITIAL_PREHEAT;
 // Température
 float temperature = NAN;
 bool temperatureOK = false;
+
+// DHT22
+float airTemperature = NAN;
+float airHumidity = NAN;
+bool dhtOK = false;
+unsigned long lastDHTRead = 0;
 
 // MQ-2
 int mq2Raw = 0;
@@ -568,6 +578,35 @@ void updateTemperature() {
 }
 
 // ============================================================
+// 13 bis. DHT22
+// ============================================================
+
+void updateDHT() {
+
+  unsigned long now = millis();
+
+  if (now - lastDHTRead < DHT_INTERVAL_MS) {
+    return;
+  }
+
+  lastDHTRead = now;
+
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+
+  if (isnan(h) || isnan(t)) {
+
+    dhtOK = false;
+
+  } else {
+
+    airHumidity = h;
+    airTemperature = t;
+    dhtOK = true;
+  }
+}
+
+// ============================================================
 // 14. MQ-2
 // ============================================================
 
@@ -872,6 +911,17 @@ void printSerialStatus() {
     Serial.println("DEFAUT");
   }
 
+  Serial.print("DHT22 : ");
+
+  if (dhtOK) {
+    Serial.print(airTemperature, 1);
+    Serial.print(" C / ");
+    Serial.print(airHumidity, 1);
+    Serial.println(" %");
+  } else {
+    Serial.println("DEFAUT");
+  }
+
   Serial.print("MQ-2 brut : ");
   Serial.println(mq2Raw);
 
@@ -1085,6 +1135,8 @@ a {color:#2467a6;}
     <div class="row"><span>Seuil minimum</span><strong id="technicalThreshold">---</strong></div>
     <div class="row"><span>Moyenne calibration</span><strong id="technicalAverage">---</strong></div>
     <div class="row"><span>Mesures calibration</span><strong id="technicalSamples">---</strong></div>
+    <div class="row"><span>Température air (DHT22)</span><strong id="technicalAirTemp">---</strong></div>
+    <div class="row"><span>Humidité (DHT22)</span><strong id="technicalHumidity">---</strong></div>
     <div class="row"><span>Mode réseau</span><strong id="technicalNetwork">---</strong></div>
     <div class="row"><span>Adresse IP</span><strong id="technicalIP">---</strong></div>
     <p><a href="/wifi">Configurer le réseau Wi-Fi</a></p>
@@ -1268,6 +1320,8 @@ function updateDashboard(d) {
   setText("technicalThreshold",d.threshold);
   setText("technicalAverage",d.calibrationAverage.toFixed(1));
   setText("technicalSamples",d.calibrationCount+" / 100");
+  setText("technicalAirTemp",d.dhtOK?d.airTemp.toFixed(1)+" °C":"Défaut");
+  setText("technicalHumidity",d.dhtOK?d.humidity.toFixed(1)+" %":"Défaut");
   setText("technicalNetwork",d.wifiConnected?"Wi-Fi maison":"Hotspot de configuration");
   setText("technicalIP",d.ip);
   setText("lastUpdate","Dernière actualisation : maintenant");
@@ -1530,6 +1584,18 @@ void handleData() {
 
   json += "\"preheatTotal\":";
   json += String((unsigned long)INITIAL_PREHEAT_MS);
+  json += ",";
+
+  json += "\"dhtOK\":";
+  json += dhtOK ? "true" : "false";
+  json += ",";
+
+  json += "\"airTemp\":";
+  json += dhtOK ? String(airTemperature, 1) : "0";
+  json += ",";
+
+  json += "\"humidity\":";
+  json += dhtOK ? String(airHumidity, 1) : "0";
 
   json += "}";
 
@@ -1755,6 +1821,9 @@ void setup() {
   ds18b20.begin();
   ds18b20.setWaitForConversion(false);
 
+  // DHT22
+  dht.begin();
+
   // EEPROM : données système et configuration Wi-Fi
   loadEEPROM();
   loadWiFiConfig();
@@ -1767,6 +1836,7 @@ void setup() {
 
   lastTemperatureRequest = now - DS18B20_INTERVAL_MS;
   lastMQ2Read = now - MQ2_INTERVAL_MS;
+  lastDHTRead = now - DHT_INTERVAL_MS;
 
   // ----------------------------------------------------------
   // HOTSPOT PERMANENT
@@ -1836,6 +1906,7 @@ void loop() {
   // Capteurs
   updateTemperature();
   updateMQ2();
+  updateDHT();
 
   // Conditionnement
   updatePreheat();
