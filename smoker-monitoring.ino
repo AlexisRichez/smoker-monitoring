@@ -2,11 +2,12 @@
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 #include <ESP8266mDNS.h>
-#include <OneWire.h>
 #include <DallasTemperature.h>
 #include <DHT.h>
 #include <EEPROM.h>
 #include <math.h>
+#include <OneWire.h>
+#include <ArduinoJson.h>
 
 // ============================================================
 // 1. CONFIGURATION WIFI
@@ -70,12 +71,19 @@ const int MQ2_ADC_MAX = 1018;
 const unsigned long EEPROM_SAVE_INTERVAL_MS = 300000UL;
 
 const unsigned long DS18B20_INTERVAL_MS = 2000UL;
-const unsigned long DS18B20_CONVERSION_MS = 750UL;
+const unsigned long DS18B20_RETRY_MS = 500UL;
+const unsigned long DS18B20_CONVERSION_MS = 500UL;
+const uint8_t DS18B20_MAX_FAILURES = 8;
+const unsigned long DS18B20_BUS_RESET_INTERVAL_MS = 30000UL;
 const unsigned long MQ2_INTERVAL_MS = 500UL;
 const unsigned long DHT_INTERVAL_MS = 2000UL;
 
 const unsigned long SERIAL_INTERVAL_MS = 1000UL;
 const unsigned long LED_BLINK_INTERVAL_MS = 500UL;
+const unsigned long SMOKE_HYSTERESIS_DELAY_MS = 5000UL;
+const unsigned long SMOKE_RESUME_MARGIN_PERCENT = 5UL;
+const unsigned long SMOKING_SAVE_INTERVAL_MS = 300000UL;
+const uint32_t SMOKING_MAGIC = 0x534D4B31;
 
 // ============================================================
 // 5. EEPROM
@@ -92,8 +100,18 @@ struct PersistentData {
   uint64_t preheatElapsed;
   int32_t smokeThreshold;
   uint8_t conditioned;
-  uint8_t reserved[3];
+  // Les trois octets réservés de l'ancienne structure sont réutilisés.
+  uint8_t preheatStatus; // 0 pending, 1 running, 2 done, 3 skipped
+  uint8_t foodGroup;
+  uint8_t foodIndex;
+  // Champs ajoutés après les octets historiques : compatibilité EEPROM.
+  uint32_t smokingMagic;
+  uint32_t smokingRemainingMs;
+  uint32_t smokingTotalMs;
+  uint8_t smokingActive;
+  uint8_t reservedNew[3];
 };
+static_assert(sizeof(PersistentData) <= WIFI_CONFIG_OFFSET, "PersistentData overlaps WiFiConfig EEPROM area");
 
 struct WiFiConfig {
   uint32_t magic;
@@ -104,19 +122,27 @@ struct WiFiConfig {
 PersistentData persistentData;
 WiFiConfig wifiConfig;
 
+void updateSelectedFoodLabel();
+
 // ============================================================
 // 6. ETATS DU SYSTEME
 // ============================================================
 
 enum SystemState {
-  INITIAL_PREHEAT,
-  WAIT_CALIBRATION,
-  STABILIZATION,
-  CALIBRATION,
-  MONITORING
+  INITIAL_PREHEAT = 0,
+  WAIT_CALIBRATION = 1,
+  STABILIZATION = 2,
+  CALIBRATION = 3,
+  MONITORING = 4,
+  PREHEAT_OFFER = 5,
+  FOOD_SELECTION = 6,
+  WAIT_SMOKE = 7
 };
 
-SystemState systemState = INITIAL_PREHEAT;
+enum PreheatStatus : uint8_t { PREHEAT_PENDING = 0, PREHEAT_RUNNING = 1, PREHEAT_DONE = 2, PREHEAT_SKIPPED = 3 };
+
+SystemState systemState = PREHEAT_OFFER;
+PreheatStatus preheatStatus = PREHEAT_PENDING;
 
 // ============================================================
 // 7. VARIABLES
@@ -160,6 +186,25 @@ unsigned long lastEEPROMSave = 0;
 bool dsConversionPending = false;
 unsigned long lastTemperatureRequest = 0;
 unsigned long temperatureRequestTime = 0;
+DeviceAddress dsAddress;
+bool dsAddressValid = false;
+uint8_t dsConsecutiveFailures = 0;
+uint32_t dsErrors = 0;
+unsigned long lastDSBusReset = 0;
+bool hasLastValidTemperature = false;
+
+// Fumage
+uint8_t selectedFoodGroup = 0;
+uint8_t selectedFoodIndex = 0;
+char selectedFoodLabel[80] = "";
+uint32_t smokingTotalMs = 0;
+uint32_t smokingRemainingMs = 0;
+unsigned long lastSmokingTick = 0;
+unsigned long lastSmokingSave = 0;
+unsigned long smokeGoodSince = 0;
+bool smokingActive = false;
+bool smokingPaused = true;
+bool smokeResumeCandidate = false;
 
 // Temporisations
 unsigned long lastMQ2Read = 0;
@@ -197,6 +242,12 @@ const char* getStateName() {
 
     case MONITORING:
       return "Surveillance active";
+    case PREHEAT_OFFER:
+      return "Conditionnement initial proposé";
+    case FOOD_SELECTION:
+      return "Choix de l'aliment";
+    case WAIT_SMOKE:
+      return "En attente de fumée";
   }
 
   return "Etat inconnu";
@@ -208,10 +259,7 @@ int getStateCode() {
 
 bool isCalibrationPossible() {
 
-  return (
-    systemState == WAIT_CALIBRATION ||
-    systemState == MONITORING
-  );
+  return systemState == WAIT_CALIBRATION;
 }
 
 bool networkAvailable() {
@@ -241,8 +289,14 @@ void saveEEPROM() {
   persistentData.preheatElapsed = preheatElapsed;
   persistentData.smokeThreshold = smokeThreshold;
 
-  persistentData.conditioned =
-    (preheatElapsed >= INITIAL_PREHEAT_MS) ? 1 : 0;
+  persistentData.conditioned = (preheatStatus == PREHEAT_DONE || preheatStatus == PREHEAT_SKIPPED) ? 1 : 0;
+  persistentData.preheatStatus = (uint8_t)preheatStatus;
+  persistentData.foodGroup = selectedFoodGroup;
+  persistentData.foodIndex = selectedFoodIndex;
+  persistentData.smokingMagic = SMOKING_MAGIC;
+  persistentData.smokingRemainingMs = smokingRemainingMs;
+  persistentData.smokingTotalMs = smokingTotalMs;
+  persistentData.smokingActive = smokingActive ? 1 : 0;
 
   EEPROM.put(0, persistentData);
   EEPROM.commit();
@@ -253,53 +307,68 @@ void saveEEPROM() {
 }
 
 void loadEEPROM() {
-
   EEPROM.begin(EEPROM_SIZE);
-
+  memset(&persistentData, 0, sizeof(persistentData));
   EEPROM.get(0, persistentData);
 
   if (persistentData.magic != EEPROM_MAGIC) {
-
-    Serial.println("[EEPROM] Donnees systeme absentes");
-
+    memset(&persistentData, 0, sizeof(persistentData));
     preheatElapsed = 0;
     smokeThreshold = 0;
-
-    systemState = INITIAL_PREHEAT;
-
+    preheatStatus = PREHEAT_PENDING;
+    selectedFoodGroup = selectedFoodIndex = 0;
+    smokingRemainingMs = smokingTotalMs = 0;
+    smokingActive = false;
+    smokingPaused = true;
+    systemState = PREHEAT_OFFER;
     saveEEPROM();
-
+    Serial.println("[EEPROM] Première initialisation : conditionnement proposé");
     return;
   }
 
   preheatElapsed = persistentData.preheatElapsed;
   smokeThreshold = persistentData.smokeThreshold;
+  if (preheatElapsed > INITIAL_PREHEAT_MS) preheatElapsed = INITIAL_PREHEAT_MS;
 
-  if (preheatElapsed > INITIAL_PREHEAT_MS) {
-    preheatElapsed = INITIAL_PREHEAT_MS;
-  }
-
-  Serial.println("[EEPROM] Donnees systeme restaurees");
-
-  Serial.print("[EEPROM] Conditionnement : ");
-  Serial.print((unsigned long)(preheatElapsed / 3600000ULL));
-  Serial.println(" heures");
-
-  Serial.print("[EEPROM] Seuil minimum : ");
-  Serial.println(smokeThreshold);
-
-  if (preheatElapsed >= INITIAL_PREHEAT_MS) {
-
-    if (smokeThreshold > 0) {
-      systemState = MONITORING;
-    } else {
-      systemState = WAIT_CALIBRATION;
-    }
-
+  // Compatibilité avec l'ancienne structure : conditioned=1 signifie terminé.
+  uint8_t storedStatus = persistentData.preheatStatus;
+  if (persistentData.smokingMagic == SMOKING_MAGIC && storedStatus <= PREHEAT_SKIPPED) {
+    // Nouveau format : le statut distingue bien terminé et passé.
+    preheatStatus = (PreheatStatus)storedStatus;
+  } else if (persistentData.conditioned == 1) {
+    // Ancien format : conditioned=1 signifiait que les 24 h étaient terminées.
+    preheatStatus = PREHEAT_DONE;
+  } else if (storedStatus <= PREHEAT_RUNNING) {
+    preheatStatus = (PreheatStatus)storedStatus;
   } else {
-
-    systemState = INITIAL_PREHEAT;
+    preheatStatus = preheatElapsed > 0 ? PREHEAT_RUNNING : PREHEAT_PENDING;
   }
+
+  // La présence d'un ancien seuil MQ-2 ne signifie pas que le
+  // conditionnement de 24 h a été effectué : on conserve le statut EEPROM.
+  selectedFoodGroup = persistentData.foodGroup;
+  selectedFoodIndex = persistentData.foodIndex;
+  if (persistentData.smokingMagic == SMOKING_MAGIC) {
+    smokingRemainingMs = persistentData.smokingRemainingMs;
+    smokingTotalMs = persistentData.smokingTotalMs;
+    smokingActive = persistentData.smokingActive != 0;
+  } else {
+    smokingRemainingMs = 0;
+    smokingTotalMs = 0;
+    smokingActive = false;
+  }
+  // Le temps passé hors tension ne s'écoule pas : le fumage redémarre en pause.
+  smokingPaused = true;
+  lastSmokingTick = millis();
+
+  if (preheatStatus == PREHEAT_PENDING) systemState = PREHEAT_OFFER;
+  else if (preheatStatus == PREHEAT_RUNNING) systemState = INITIAL_PREHEAT;
+  else if (smokingActive && smokingRemainingMs > 0) systemState = MONITORING;
+  else if (smokeThreshold > 0 && preheatStatus != PREHEAT_PENDING) systemState = FOOD_SELECTION;
+  else systemState = FOOD_SELECTION;
+
+  Serial.println("[EEPROM] Donnees restaurees");
+  Serial.printf("[EEPROM] Conditionnement=%u, seuil=%d, fumage restant=%lu ms\n", (unsigned)preheatStatus, smokeThreshold, (unsigned long)smokingRemainingMs);
 }
 
 // ============================================================
@@ -328,8 +397,6 @@ bool loadWiFiConfig() {
 
   Serial.println("[WIFI] Configuration Wi-Fi restauree");
 
-  Serial.print("[WIFI] SSID memorise : ");
-  Serial.println(wifiConfig.ssid);
 
   return true;
 }
@@ -421,12 +488,10 @@ void connectToHomeWiFi() {
   Serial.println();
   Serial.println("[WIFI] Tentative de connexion au reseau domestique");
 
-  Serial.print("[WIFI] SSID : ");
-  Serial.println(wifiConfig.ssid);
 
   WiFi.mode(WIFI_AP_STA);
   WiFi.hostname(MDNS_HOSTNAME);
-  WiFi.setAutoReconnect(true);
+  WiFi.setAutoReconnect(false);
 
   WiFi.begin(
     wifiConfig.ssid,
@@ -540,40 +605,63 @@ void updateWiFi() {
 // 13. DS18B20
 // ============================================================
 
-void updateTemperature() {
+void resetDS18B20Bus(unsigned long now) {
+  if (now - lastDSBusReset < DS18B20_BUS_RESET_INTERVAL_MS) return;
+  lastDSBusReset = now;
+  Serial.println("[DS18B20] Reinitialisation du bus OneWire");
+  ds18b20.begin();
+  ds18b20.setWaitForConversion(false);
+  ds18b20.setResolution(10);
+  dsAddressValid = ds18b20.getAddress(dsAddress, 0);
+  if (dsAddressValid) Serial.println("[DS18B20] Adresse detectee");
+  else Serial.println("[DS18B20] Sonde non detectee au demarrage");
+  ds18b20.setResolution(10);
+  dsAddressValid = ds18b20.getAddress(dsAddress, 0);
+  dsConsecutiveFailures = 0;
+  dsConversionPending = false;
+  lastTemperatureRequest = now - DS18B20_INTERVAL_MS;
+}
 
+void updateTemperature() {
   unsigned long now = millis();
 
-  if (dsConversionPending &&
-      now - temperatureRequestTime >= DS18B20_CONVERSION_MS) {
-
-    float value = ds18b20.getTempCByIndex(0);
-
-    if (value != DEVICE_DISCONNECTED_C &&
-        value > -55.0 &&
-        value < 125.0 &&
-        value != 85.0) {
-
+  if (dsConversionPending && now - temperatureRequestTime >= DS18B20_CONVERSION_MS) {
+    float value = dsAddressValid ? ds18b20.getTempC(dsAddress) : DEVICE_DISCONNECTED_C;
+    bool valid = isfinite(value) && value != DEVICE_DISCONNECTED_C && value != -127.0 && value != 85.0 && value > -55.0 && value < 125.0;
+    dsConversionPending = false;
+    if (valid) {
       temperature = value;
       temperatureOK = true;
-
+      hasLastValidTemperature = true;
+      dsConsecutiveFailures = 0;
+      lastTemperatureRequest = now;
     } else {
-
-      temperatureOK = false;
+      dsErrors++;
+      if (dsConsecutiveFailures < 255) dsConsecutiveFailures++;
+      Serial.printf("[DS18B20] Lecture invalide (%u/8), total=%lu\n", dsConsecutiveFailures, (unsigned long)dsErrors);
+      if (dsConsecutiveFailures >= DS18B20_MAX_FAILURES) {
+        temperatureOK = false;
+        resetDS18B20Bus(now);
+      }
+      lastTemperatureRequest = now - DS18B20_INTERVAL_MS + DS18B20_RETRY_MS;
     }
-
-    dsConversionPending = false;
   }
 
-  if (!dsConversionPending &&
-      now - lastTemperatureRequest >= DS18B20_INTERVAL_MS) {
-
-    ds18b20.requestTemperatures();
-
-    lastTemperatureRequest = now;
-    temperatureRequestTime = now;
-
-    dsConversionPending = true;
+  if (!dsConversionPending && now - lastTemperatureRequest >= DS18B20_INTERVAL_MS) {
+    if (!dsAddressValid) dsAddressValid = ds18b20.getAddress(dsAddress, 0);
+    if (dsAddressValid) {
+      ds18b20.requestTemperatures();
+      temperatureRequestTime = now;
+      dsConversionPending = true;
+    } else {
+      dsErrors++;
+      if (dsConsecutiveFailures < 255) dsConsecutiveFailures++;
+      if (dsConsecutiveFailures >= DS18B20_MAX_FAILURES) {
+        temperatureOK = false;
+        resetDS18B20Bus(now);
+      }
+      lastTemperatureRequest = now - DS18B20_INTERVAL_MS + DS18B20_RETRY_MS;
+    }
   }
 }
 
@@ -648,41 +736,66 @@ void updateMQ2() {
 // 15. CONDITIONNEMENT INITIAL
 // ============================================================
 
-void updatePreheat() {
-
-  if (systemState != INITIAL_PREHEAT) {
-    return;
-  }
-
-  unsigned long now = millis();
-
-  unsigned long elapsed = now - lastPreheatUpdate;
-
-  lastPreheatUpdate = now;
-
-  preheatElapsed += elapsed;
-
-  if (preheatElapsed >= INITIAL_PREHEAT_MS) {
-
-    preheatElapsed = INITIAL_PREHEAT_MS;
-
-    systemState = WAIT_CALIBRATION;
-
-    Serial.println();
-    Serial.println("================================");
-    Serial.println("[SYSTEME] CONDITIONNEMENT TERMINE");
-    Serial.println("[SYSTEME] Calibration necessaire");
-    Serial.println("================================");
-
-    saveEEPROM();
-
-    return;
-  }
-
-  if (now - lastEEPROMSave >= EEPROM_SAVE_INTERVAL_MS) {
-    saveEEPROM();
-  }
+void startPreheat() {
+  if (preheatStatus != PREHEAT_PENDING) return;
+  preheatStatus = PREHEAT_RUNNING;
+  systemState = INITIAL_PREHEAT;
+  lastPreheatUpdate = millis();
+  saveEEPROM();
 }
+
+void interruptPreheat() {
+  if (preheatStatus != PREHEAT_RUNNING || systemState != INITIAL_PREHEAT) return;
+  // Met à jour le temps écoulé avant de mettre le conditionnement en pause.
+  unsigned long now = millis();
+  preheatElapsed += (unsigned long)(now - lastPreheatUpdate);
+  if (preheatElapsed > INITIAL_PREHEAT_MS) preheatElapsed = INITIAL_PREHEAT_MS;
+  preheatStatus = PREHEAT_PENDING;
+  systemState = PREHEAT_OFFER;
+  saveEEPROM();
+  Serial.println("[SYSTEME] Conditionnement interrompu et sauvegarde");
+}
+
+void restartPreheat() {
+  // Relance volontaire depuis zéro, sans effacer le seuil MQ-2 ni le Wi-Fi.
+  preheatElapsed = 0;
+  preheatStatus = PREHEAT_RUNNING;
+  systemState = INITIAL_PREHEAT;
+  lastPreheatUpdate = millis();
+  // Une nouvelle période de conditionnement invalide la session de fumage en cours.
+  smokingActive = false;
+  smokingPaused = true;
+  smokingRemainingMs = 0;
+  smokingTotalMs = 0;
+  saveEEPROM();
+  Serial.println("[SYSTEME] Nouveau conditionnement de 24 h lancé depuis zéro");
+}
+
+void skipPreheat() {
+  if (preheatStatus != PREHEAT_PENDING && preheatStatus != PREHEAT_RUNNING) return;
+  preheatStatus = PREHEAT_SKIPPED;
+  preheatElapsed = 0;
+  systemState = FOOD_SELECTION;
+  saveEEPROM();
+}
+
+void updatePreheat() {
+  if (systemState != INITIAL_PREHEAT || preheatStatus != PREHEAT_RUNNING) return;
+  unsigned long now = millis();
+  preheatElapsed += (unsigned long)(now - lastPreheatUpdate);
+  lastPreheatUpdate = now;
+  if (preheatElapsed >= INITIAL_PREHEAT_MS) {
+    preheatElapsed = INITIAL_PREHEAT_MS;
+    preheatStatus = PREHEAT_DONE;
+    systemState = FOOD_SELECTION;
+    saveEEPROM();
+    Serial.println("[SYSTEME] Conditionnement termine");
+    return;
+  }
+  if (now - lastEEPROMSave >= EEPROM_SAVE_INTERVAL_MS) saveEEPROM();
+}
+
+void startSmokingTimer();
 
 // ============================================================
 // 16. CALIBRATION
@@ -814,6 +927,7 @@ void updateCalibration() {
     }
 
     systemState = MONITORING;
+    startSmokingTimer();
 
     saveEEPROM();
 
@@ -829,6 +943,118 @@ void updateCalibration() {
 
     Serial.println("[CALIBRATION] Surveillance active");
     Serial.println("================================");
+  }
+}
+
+// ============================================================
+// 16 bis. CATALOGUE ALIMENTAIRE ET MINUTEUR
+// ============================================================
+
+const char FOOD_JSON[] PROGMEM = R"foodjson(
+{"cold_smoker":[
+{"name":"Poissons gras","icon":"🐟","description":"Chair riche en huile, qui prend très bien la fumée.","foods":["Saumon","Truite","Hareng","Maquereau","Anguille"],"duration_hours":{"min":6,"max":12}},
+{"name":"Poissons blancs","icon":"🐟","description":"Chair maigre et délicate, à fumer plus doucement.","foods":["Cabillaud","Haddock","Lieu noir","Merlan"],"duration_hours":{"min":4,"max":8}},
+{"name":"Viandes","icon":"🥩","description":"Pièces salées au préalable, qui demandent un fumage long.","foods":["Magret de canard","Jambon","Lard","Saucisson"],"duration_hours":{"min":12,"max":48}},
+{"name":"Fromages","icon":"🧀","description":"Pâtes fermes qui absorbent la fumée en surface.","foods":["Cheddar","Gouda","Emmental","Mozzarella"],"duration_hours":{"min":1,"max":4}},
+{"name":"Produits laitiers gras","icon":"🧈","description":"Fragiles, à fumer très brièvement et très au froid.","foods":["Beurre","Crème épaisse"],"duration_hours":{"min":1,"max":2}},
+{"name":"Autres","icon":"🥚","description":"Petits produits qui prennent vite le goût de fumé.","foods":["Œufs durs","Tomates","Ail","Noix","Sel"],"duration_hours":{"min":1,"max":4}}
+]})foodjson";
+
+bool loadFoodCatalog(JsonDocument& doc) {
+  DeserializationError err = deserializeJson(doc, FPSTR(FOOD_JSON));
+  if (err) { Serial.printf("[FOOD] Erreur JSON: %s\n", err.c_str()); return false; }
+  return true;
+}
+
+bool getSelectedFood(JsonDocument& doc, JsonObject& group, const char*& foodName) {
+  if (!loadFoodCatalog(doc)) return false;
+  JsonArray groups = doc["cold_smoker"].as<JsonArray>();
+  if (selectedFoodGroup >= groups.size()) return false;
+  group = groups[selectedFoodGroup].as<JsonObject>();
+  JsonArray foods = group["foods"].as<JsonArray>();
+  if (selectedFoodIndex >= foods.size()) return false;
+  foodName = foods[selectedFoodIndex].as<const char*>();
+  return foodName != nullptr;
+}
+
+void updateSelectedFoodLabel() {
+  JsonDocument doc;
+  JsonObject group;
+  const char* foodName = nullptr;
+  selectedFoodLabel[0] = '\0';
+  if (!getSelectedFood(doc, group, foodName)) return;
+  const char* icon = group["icon"] | "";
+  snprintf(selectedFoodLabel, sizeof(selectedFoodLabel), "%s %s", icon, foodName);
+}
+
+void saveSmokingState() {
+  persistentData.magic = EEPROM_MAGIC;
+  persistentData.preheatElapsed = preheatElapsed;
+  persistentData.smokeThreshold = smokeThreshold;
+  persistentData.conditioned = (preheatStatus == PREHEAT_DONE || preheatStatus == PREHEAT_SKIPPED) ? 1 : 0;
+  persistentData.preheatStatus = (uint8_t)preheatStatus;
+  persistentData.foodGroup = selectedFoodGroup;
+  persistentData.foodIndex = selectedFoodIndex;
+  persistentData.smokingMagic = SMOKING_MAGIC;
+  persistentData.smokingRemainingMs = smokingRemainingMs;
+  persistentData.smokingTotalMs = smokingTotalMs;
+  persistentData.smokingActive = smokingActive ? 1 : 0;
+  EEPROM.put(0, persistentData);
+  EEPROM.commit();
+  lastSmokingSave = millis();
+}
+
+void startSmokingTimer() {
+  JsonDocument doc;
+  JsonObject group;
+  const char* foodName = nullptr;
+  if (!getSelectedFood(doc, group, foodName)) return;
+  JsonObject duration = group["duration_hours"].as<JsonObject>();
+  uint32_t maxHours = duration["max"] | 0;
+  if (maxHours == 0) return;
+  smokingTotalMs = maxHours * 3600000UL;
+  if (smokingRemainingMs == 0 || !smokingActive) smokingRemainingMs = smokingTotalMs;
+  smokingActive = true;
+  smokingPaused = true;
+  smokeResumeCandidate = false;
+  smokeGoodSince = 0;
+  lastSmokingTick = millis();
+  lastSmokingSave = millis();
+  saveSmokingState();
+}
+
+void updateSmokingTimer() {
+  unsigned long now = millis();
+  if (!smokingActive || smokingRemainingMs == 0 || systemState != MONITORING) return;
+  bool smokeGood = !mq2SensorFault && smokeThreshold > 0 && mq2Raw >= (int)(smokeThreshold * (1.0 + SMOKE_RESUME_MARGIN_PERCENT / 100.0));
+  if (!smokeGood) {
+    if (!smokingPaused) {
+      smokingPaused = true;
+      smokeGoodSince = 0;
+      saveSmokingState();
+    }
+  } else if (smokingPaused) {
+    if (smokeGoodSince == 0) smokeGoodSince = now;
+    if (now - smokeGoodSince >= SMOKE_HYSTERESIS_DELAY_MS) {
+      smokingPaused = false;
+      lastSmokingTick = now;
+      saveSmokingState();
+    }
+  }
+  if (!smokingPaused) {
+    uint32_t elapsed = now - lastSmokingTick;
+    lastSmokingTick = now;
+    smokingRemainingMs = elapsed >= smokingRemainingMs ? 0 : smokingRemainingMs - elapsed;
+    if (smokingRemainingMs == 0) {
+      smokingActive = false;
+      smokingPaused = true;
+      saveSmokingState();
+      Serial.println("[FUMAGE] Minuteur termine");
+    } else if (now - lastSmokingSave >= SMOKING_SAVE_INTERVAL_MS) {
+      saveSmokingState();
+    }
+  } else {
+    lastSmokingTick = now;
   }
 }
 
@@ -856,9 +1082,7 @@ void updateLEDs() {
   );
 
   bool calibrationActive =
-    (systemState == INITIAL_PREHEAT ||
-     systemState == STABILIZATION ||
-     systemState == CALIBRATION);
+    (systemState == INITIAL_PREHEAT || systemState == STABILIZATION || systemState == CALIBRATION);
 
   digitalWrite(
     PIN_LED_CALIB,
@@ -910,6 +1134,9 @@ void printSerialStatus() {
   } else {
     Serial.println("DEFAUT");
   }
+
+  Serial.print("Erreurs DS18B20 : ");
+  Serial.println(dsErrors);
 
   Serial.print("DHT22 : ");
 
@@ -983,390 +1210,36 @@ void printSerialStatus() {
 // ============================================================
 
 const char MAIN_PAGE[] PROGMEM = R"rawliteral(
-<!DOCTYPE html>
-<html lang="fr">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fumoir - Surveillance</title>
+<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fumoir</title>
 <style>
-body {
-  margin:0;
-  padding:16px;
-  background:#f3f5f8;
-  color:#202936;
-  font-family:Arial,sans-serif;
-}
-.container {max-width:650px;margin:auto;}
-.card {
-  background:white;
-  border-radius:14px;
-  padding:18px;
-  margin-bottom:13px;
-  box-shadow:0 2px 8px rgba(0,0,0,.04);
-}
-.header {
-  display:flex;
-  justify-content:space-between;
-  align-items:center;
-  margin-bottom:16px;
-}
-.logo {font-size:22px;font-weight:800;}
-.logo span {color:#e87932;}
-.grid {display:grid;grid-template-columns:1fr 1fr;gap:12px;}
-.label {font-size:11px;color:#788493;font-weight:bold;margin-bottom:10px;}
-.value {font-size:28px;font-weight:800;margin-bottom:8px;}
-.muted {font-size:12px;color:#788493;line-height:1.5;}
-.tag {
-  display:inline-block;padding:5px 9px;border-radius:20px;
-  font-size:11px;font-weight:bold;
-}
-.green {background:#e5f6ed;color:#15965a;}
-.red {background:#fdeaea;color:#d94343;}
-.orange {background:#fff3d9;color:#d58b19;}
-.status {border-left:5px solid #15965a;}
-.status.alert {border-left-color:#d94343;}
-.status.wait {border-left-color:#d58b19;}
-.status-title {font-size:19px;font-weight:800;margin-bottom:7px;}
-.progress {height:11px;background:#e9edf1;border-radius:20px;overflow:hidden;margin:12px 0;}
-.bar {height:100%;width:0;background:#15965a;}
-.bar.red {background:#d94343;}
-.bar.orange {background:#d58b19;}
-.row {
-  display:flex;justify-content:space-between;
-  padding:11px 0;border-bottom:1px solid #e6eaf0;font-size:13px;
-}
-button {
-  width:100%;border:0;border-radius:10px;padding:14px;
-  background:#253447;color:white;font-weight:bold;margin-top:12px;
-}
-button:disabled {opacity:.4;}
-a {color:#2467a6;}
-.hidden {display:none;}
-.footer {text-align:center;font-size:11px;color:#788493;padding:10px;}
-@media(max-width:390px) {
-  body {padding:10px;}
-  .card {padding:14px;}
-  .value {font-size:24px;}
-}
-</style>
-</head>
-<body>
-<div class="container">
-
-<div class="header">
-  <div class="logo"><span>🔥</span> FUMOIR</div>
-  <span id="wifi" class="tag orange">Connexion...</span>
-</div>
-
-<div id="mainStatus" class="card status">
-  <div id="statusTitle" class="status-title">Initialisation...</div>
-  <div id="statusDescription" class="muted">Connexion au système.</div>
-</div>
-
-<div class="grid">
-  <div class="card">
-    <div class="label">🌡 TEMPERATURE</div>
-    <div class="value"><span id="temperature">--.-</span> °C</div>
-    <span id="temperatureStatus" class="tag orange">En attente</span>
-  </div>
-  <div class="card">
-    <div class="label">☁ NIVEAU DE FUMEE</div>
-    <div id="smokeText" class="value" style="font-size:21px">En attente</div>
-    <span id="smokeStatus" class="tag orange">En attente</span>
-  </div>
-</div>
-
-<div class="card">
-  <strong>Surveillance de la fumée</strong>
-  <div class="row"><span>Valeur MQ-2</span><strong id="mq2">---</strong></div>
-  <div class="row"><span>Seuil minimum</span><strong id="threshold">---</strong></div>
-  <div class="progress"><div id="smokeBar" class="bar"></div></div>
-  <div class="muted">
-    <span id="variation">--</span> % par rapport au seuil.
-    <span id="smokeConclusion">En attente</span>
-  </div>
-  <p class="muted">
-    Le système vérifie uniquement que le niveau de fumée reste
-    supérieur au seuil minimum défini lors de la calibration.
-  </p>
-</div>
-
-<div id="preheatCard" class="card hidden">
-  <strong>Conditionnement initial</strong>
-  <p class="muted">Le capteur MQ-2 effectue son conditionnement initial.</p>
-  <div class="row">
-    <strong id="preheatProgress">0 %</strong>
-    <span id="preheatRemaining">Temps restant : --</span>
-  </div>
-  <div class="progress"><div id="preheatBar" class="bar orange"></div></div>
-</div>
-
-<div id="calibrationCard" class="card hidden">
-  <strong>Calibration du détecteur</strong>
-  <p id="calibrationDescription" class="muted">
-    Place le fumoir dans ses conditions normales de fonctionnement,
-    avec une fumée satisfaisante.
-  </p>
-  <div id="calibrationProgressContainer" class="hidden">
-    <div class="row">
-      <strong id="calibrationProgress">0 / 100</strong>
-      <span id="calibrationPercent">0 %</span>
-    </div>
-    <div class="progress"><div id="calibrationBar" class="bar orange"></div></div>
-  </div>
-  <button id="calibrationButton" onclick="startCalibration()">
-    Lancer la calibration
-  </button>
-</div>
-
-<div class="card">
-  <strong>Etat des équipements</strong>
-  <div class="row"><span>Sonde de température</span><span id="dsStatus" class="tag orange">---</span></div>
-  <div class="row"><span>Détecteur MQ-2</span><span id="mqStatus" class="tag orange">---</span></div>
-  <div class="row"><span>Réseau Wi-Fi</span><span id="wifiStatus" class="tag orange">---</span></div>
-</div>
-
-<div class="card">
-  <details>
-    <summary>⚙ Détails techniques</summary>
-    <div class="row"><span>Etat du système</span><strong id="technicalState">---</strong></div>
-    <div class="row"><span>Valeur ADC MQ-2</span><strong id="technicalMQ2">---</strong></div>
-    <div class="row"><span>Seuil minimum</span><strong id="technicalThreshold">---</strong></div>
-    <div class="row"><span>Moyenne calibration</span><strong id="technicalAverage">---</strong></div>
-    <div class="row"><span>Mesures calibration</span><strong id="technicalSamples">---</strong></div>
-    <div class="row"><span>Température air (DHT22)</span><strong id="technicalAirTemp">---</strong></div>
-    <div class="row"><span>Humidité (DHT22)</span><strong id="technicalHumidity">---</strong></div>
-    <div class="row"><span>Mode réseau</span><strong id="technicalNetwork">---</strong></div>
-    <div class="row"><span>Adresse IP</span><strong id="technicalIP">---</strong></div>
-    <p><a href="/wifi">Configurer le réseau Wi-Fi</a></p>
-  </details>
-</div>
-
-<div class="card">
-  <a href="/wifi">⚙ Modifier les identifiants Wi-Fi</a>
-</div>
-
-<div class="footer">
-  FUMOIR COLD · Mise à jour automatique
-  <br><span id="lastUpdate">Connexion...</span>
-</div>
-
-</div>
-
+:root{--ink:#202936;--muted:#718096;--bg:#f3f5f8;--green:#15965a;--orange:#d58b19;--red:#d94343;--blue:#2876c7}*{box-sizing:border-box}body{margin:0;padding:14px;background:var(--bg);color:var(--ink);font-family:Arial,sans-serif}.container{max-width:680px;margin:auto}.header{display:flex;justify-content:space-between;align-items:center;margin:8px 0 16px}.logo{font-size:23px;font-weight:800}.logo span{color:#e87932}.card{background:white;border-radius:16px;padding:18px;margin-bottom:13px;box-shadow:0 2px 8px #00000008}.muted{color:var(--muted);font-size:14px;line-height:1.5}.title{font-size:21px;font-weight:800;margin:0 0 8px}.step{text-align:center;color:var(--muted);font-weight:bold;font-size:13px;margin:6px 0 12px}.dots{display:flex;gap:8px;justify-content:center;margin:10px 0 18px}.dot{width:9px;height:9px;border-radius:50%;background:#d9e0e8}.dot.active{background:var(--blue)}.btn{display:block;width:100%;min-height:50px;border:0;border-radius:12px;padding:14px 16px;margin-top:10px;font-size:16px;font-weight:700;cursor:pointer;background:#253447;color:white}.btn:active{transform:scale(.99)}.btn.secondary{background:#e8edf3;color:#263648}.btn.danger{background:#b83232;color:white}.btn:disabled{opacity:.45}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.foodcard{border:2px solid #e3e9ef;border-radius:14px;padding:16px;text-align:left;background:#fff;cursor:pointer;min-height:116px}.foodcard.selected{border-color:var(--blue);background:#eff6ff}.foodicon{font-size:32px}.foodname{font-weight:800;margin:7px 0}.tag{display:inline-block;padding:5px 9px;border-radius:20px;font-size:12px;font-weight:bold;background:#fff3d9;color:var(--orange)}.tag.green{background:#e5f6ed;color:var(--green)}.tag.red{background:#fdeaea;color:var(--red)}.tag.blue{background:#e8f2ff;color:var(--blue)}.hidden{display:none!important}.row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid #e6eaf0;font-size:14px}.value{font-size:30px;font-weight:800}.progress{height:11px;background:#e9edf1;border-radius:20px;overflow:hidden;margin:12px 0}.bar{height:100%;background:var(--green);width:0}.bar.orange{background:var(--orange)}.bar.blue{background:var(--blue)}.status{border-left:5px solid var(--green)}.status.wait{border-left-color:var(--orange)}.status.alert{border-left-color:var(--red)}.status.blue{border-left-color:var(--blue)}a{color:#2467a6}.footer{text-align:center;color:var(--muted);font-size:11px;padding:10px}@media(max-width:390px){body{padding:9px}.card{padding:14px}.grid{gap:8px}.foodcard{padding:12px}}
+</style></head><body><div class="container"><div class="header"><div class="logo"><span>🔥</span> FUMOIR</div><span id="wifi" class="tag">Connexion...</span></div>
+<div id="preheatOffer" class="card hidden"><div class="title">Conditionnement du capteur MQ-2</div><p class="muted" id="preheatOfferText">Conditionnement initial de 24 h. Il peut être interrompu puis repris ultérieurement.</p><button class="btn" id="preheatStartButton" onclick="post('/preheat/start')">Lancer le conditionnement</button><button class="btn secondary" id="preheatRestartButton" class="btn secondary hidden" onclick="if(confirm('Recommencer les 24 h depuis zéro ? Le temps déjà effectué sera effacé.'))post('/preheat/restart')">Recommencer depuis zéro</button><button class="btn secondary" onclick="if(confirm('Passer le conditionnement initial ?'))post('/preheat/skip')">Passer cette étape</button></div>
+<div id="preheatRun" class="card hidden"><div class="title">Conditionnement initial</div><p class="muted">Le capteur MQ-2 effectue son conditionnement. Tu peux consulter cette page pendant l'opération.</p><div class="row"><b id="preheatPct">0 %</b><span id="preheatLeft">--</span></div><div class="progress"><div id="preheatBar" class="bar orange"></div></div><div class="row"><span>Valeur MQ-2</span><b id="preheatMq">---</b></div><button class="btn danger" onclick="if(confirm('Mettre le conditionnement en pause ? Le temps déjà effectué sera conservé.'))post('/preheat/abort')">Interrompre / mettre en pause</button></div>
+<div id="stepPanel" class="hidden"><div class="step" id="stepLabel">Étape 1 sur 2</div><div class="dots"><i class="dot" id="dot1"></i><i class="dot" id="dot2"></i></div></div>
+<div id="foodStep" class="hidden"><div class="card"><div class="title">Que souhaites-tu fumer ?</div><p class="muted">Choisis une catégorie, puis un aliment.</p><div id="groups" class="grid"></div><div id="foodDetail" class="hidden"><hr style="border:0;border-top:1px solid #e6eaf0;margin:16px 0"><h3 id="groupTitle"></h3><p class="muted" id="groupDescription"></p><div id="foods" class="grid"></div><p class="muted" id="durationText"></p><button id="foodContinue" class="btn" disabled onclick="chooseFood()">Continuer</button></div></div></div>
+<div id="calStep" class="hidden"><div class="card status wait"><div class="title">Attendre une fumée satisfaisante</div><p class="muted">Vérifie que la fumée est présente et stable, puis lance la calibration. La stabilisation dure 5 minutes.</p><div class="row"><span>Valeur MQ-2</span><b id="calMq">---</b></div><div class="row"><span>Seuil actuel</span><b id="calThreshold">Non défini</b></div><div id="calProgressBox" class="hidden"><div class="row"><b id="calProgress">Stabilisation</b><span id="calPercent">0 %</span></div><div class="progress"><div id="calBar" class="bar blue"></div></div></div><button id="calButton" class="btn" onclick="post('/calibrate')">La fumée est satisfaisante — calibrer</button><button id="calCancel" class="btn danger hidden" onclick="if(confirm('Annuler la calibration ?'))post('/calibrate/cancel')">Annuler la calibration</button><button class="btn secondary" onclick="if(confirm('Revenir au choix de l’aliment ? Le minuteur sera réinitialisé.'))post('/food/back')">Retour au choix de l’aliment</button></div></div>
+<div id="dashboard" class="hidden"><div id="mainStatus" class="card status"><div class="title" id="statusTitle">Surveillance active</div><p class="muted" id="statusDesc"></p></div><div class="grid"><div class="card"><div class="muted">🌡 TEMPÉRATURE</div><div class="value"><span id="temperature">--.-</span> °C</div><span id="temperatureStatus" class="tag">En attente</span></div><div class="card"><div class="muted">☁ NIVEAU DE FUMÉE</div><div class="value" style="font-size:22px" id="smokeText">En attente</div><span id="smokeStatus" class="tag">En attente</span></div></div>
+<div class="card"><div class="title">Fumage en cours</div><div class="row"><span>Aliment</span><b id="foodName">---</b></div><div class="row"><span>Durée totale</span><b id="smokeTotal">---</b></div><div class="row"><span>Temps restant</span><b id="smokeRemaining">---</b></div><div class="progress"><div id="smokeTimerBar" class="bar"></div></div><span id="timerStatus" class="tag">En attente</span></div>
+<div class="card"><div class="title">Surveillance de la fumée</div><div class="row"><span>Valeur MQ-2</span><b id="mq2">---</b></div><div class="row"><span>Seuil minimum</span><b id="threshold">---</b></div><div class="progress"><div id="smokeBar" class="bar"></div></div><div class="muted"><span id="variation">--</span> % par rapport au seuil.</div></div>
+<div class="card"><div class="title">État des équipements</div><div class="row"><span>Sonde de température</span><span id="dsStatus" class="tag">---</span></div><div class="row"><span>Détecteur MQ-2</span><span id="mqStatus" class="tag">---</span></div><div class="row"><span>Wi-Fi</span><span id="wifiStatus" class="tag">---</span></div></div>
+<div class="card"><details><summary>⚙ Détails techniques</summary><div class="row"><span>État du système</span><b id="technicalState">---</b></div><div class="row"><span>Valeur ADC MQ-2</span><b id="technicalMQ2">---</b></div><div class="row"><span>Seuil minimum</span><b id="technicalThreshold">---</b></div><div class="row"><span>Moyenne calibration</span><b id="technicalAverage">---</b></div><div class="row"><span>Mesures calibration</span><b id="technicalSamples">---</b></div><div class="row"><span>Température air (DHT22)</span><b id="technicalAirTemp">---</b></div><div class="row"><span>Humidité (DHT22)</span><b id="technicalHumidity">---</b></div><div class="row"><span>Erreurs DS18B20</span><b id="dsErrors">0</b></div><div class="row"><span>Réseau utilisé par cette page</span><b id="technicalNetwork">---</b></div><div class="row"><span>Adresse IP</span><b id="technicalIP">---</b></div><button class="btn secondary" onclick="if(confirm('Relancer le conditionnement MQ-2 de 24 h depuis zéro ? Le seuil actuel et les identifiants Wi-Fi seront conservés, mais la session de fumage en cours sera arrêtée.'))post('/preheat/restart')">Relancer le conditionnement 24 h</button><a class="btn secondary" style="text-decoration:none" href="/wifi">Configurer le Wi-Fi</a></details><button class="btn danger" onclick="if(confirm('Annuler le fumage en cours et revenir au choix de l’aliment ? Le minuteur sera réinitialisé.'))post('/food/back')">Annuler le fumage</button></div></div>
+<div class="footer">FUMOIR COLD · Mise à jour automatique <span id="lastUpdate"></span></div></div>
 <script>
-function setText(id,text) {
-  document.getElementById(id).textContent=text;
-}
-function setTag(id,text,color) {
-  const e=document.getElementById(id);
-  e.textContent=text;
-  e.className="tag "+color;
-}
-function formatDuration(ms) {
-  let s=Math.floor(ms/1000);
-  return Math.floor(s/3600)+" h "+Math.floor((s%3600)/60)+" min";
-}
-
-function updateDashboard(d) {
-
-  if(d.wifiConnected) {
-    setText("wifi","● Wi-Fi maison");
-    setTag("wifiStatus","Connecté","green");
-  } else {
-    setText("wifi","● Hotspot de configuration");
-    setTag("wifiStatus","Hotspot","orange");
-  }
-
-  if(d.temperatureOK) {
-    setText("temperature",d.temperature.toFixed(1));
-    setTag("temperatureStatus","Capteur OK","green");
-    setTag("dsStatus","OK","green");
-  } else {
-    setText("temperature","--.-");
-    setTag("temperatureStatus","Défaut","red");
-    setTag("dsStatus","Défaut","red");
-  }
-
-  setText("mq2",d.mq2);
-  setText("threshold",d.threshold>0?d.threshold:"---");
-
-  if(d.mqFault) {
-    setText("smokeText","Indisponible");
-    setTag("smokeStatus","Défaut capteur","red");
-    setTag("mqStatus","Défaut","red");
-  } else {
-    setTag("mqStatus","OK","green");
-    if(d.stateCode===4 && d.threshold>0) {
-      if(d.smokeAlert) {
-        setText("smokeText","Insuffisante");
-        setTag("smokeStatus","Manque de fumée","red");
-      } else {
-        setText("smokeText","Suffisante");
-        setTag("smokeStatus","Niveau correct","green");
-      }
-    } else {
-      setText("smokeText","En attente");
-      setTag("smokeStatus","Non surveillée","orange");
-    }
-  }
-
-  setText("variation",d.variation.toFixed(1));
-
-  let percentage=0;
-  if(d.threshold>0) {
-    percentage=Math.min(100,Math.max(0,(d.mq2/(d.threshold*1.5))*100));
-  }
-
-  const bar=document.getElementById("smokeBar");
-  bar.style.width=percentage+"%";
-
-  if(d.smokeAlert) {
-    bar.className="bar red";
-    setText("smokeConclusion","Sous le seuil");
-  } else if(d.stateCode===4 && !d.mqFault) {
-    bar.className="bar";
-    setText("smokeConclusion","Au-dessus du seuil");
-  } else {
-    bar.className="bar orange";
-    setText("smokeConclusion","En attente");
-  }
-
-  const main=document.getElementById("mainStatus");
-  main.className="card status";
-
-  let title="",description="";
-
-  if(d.stateCode===0) {
-    title="Conditionnement initial";
-    description="Le capteur effectue son conditionnement. La surveillance sera disponible à son terme.";
-    main.classList.add("wait");
-  } else if(d.stateCode===1) {
-    title="Calibration nécessaire";
-    description="Le conditionnement est terminé. Lance une calibration avec une fumée satisfaisante.";
-    main.classList.add("wait");
-  } else if(d.stateCode===2) {
-    title="Stabilisation du capteur";
-    description="Le capteur se stabilise avant l'acquisition des mesures.";
-    main.classList.add("wait");
-  } else if(d.stateCode===3) {
-    title="Calibration en cours";
-    description="Acquisition des mesures du capteur MQ-2.";
-    main.classList.add("wait");
-  } else if(d.stateCode===4) {
-    if(d.sensorFault) {
-      title="Défaut détecté";
-      description="Un capteur nécessite une vérification.";
-      main.classList.add("alert");
-    } else if(d.smokeAlert) {
-      title="Manque de fumée";
-      description="Le niveau de fumée est passé sous le seuil minimum.";
-      main.classList.add("alert");
-    } else {
-      title="Surveillance active";
-      description="Le système fonctionne normalement. Le niveau de fumée est suffisant.";
-    }
-  }
-
-  setText("statusTitle",title);
-  setText("statusDescription",description);
-
-  const preheat=document.getElementById("preheatCard");
-  if(d.stateCode===0) {
-    preheat.classList.remove("hidden");
-    let p=Math.min(100,(d.preheatElapsed/d.preheatTotal)*100);
-    setText("preheatProgress",p.toFixed(1)+" %");
-    setText("preheatRemaining","Temps restant : "+formatDuration(d.preheatRemaining));
-    document.getElementById("preheatBar").style.width=p+"%";
-  } else {
-    preheat.classList.add("hidden");
-  }
-
-  const cal=document.getElementById("calibrationCard");
-  const btn=document.getElementById("calibrationButton");
-  const desc=document.getElementById("calibrationDescription");
-  const progress=document.getElementById("calibrationProgressContainer");
-
-  if(d.stateCode>=1) cal.classList.remove("hidden");
-  else cal.classList.add("hidden");
-
-  if(d.stateCode===1) {
-    btn.disabled=false;
-    btn.textContent="Lancer la calibration";
-    desc.textContent="Place le fumoir dans ses conditions normales de fonctionnement, avec une fumée satisfaisante.";
-    progress.classList.add("hidden");
-  } else if(d.stateCode===2) {
-    btn.disabled=true;
-    btn.textContent="Stabilisation en cours...";
-    desc.textContent="Le capteur se stabilise pendant 5 minutes avant les mesures.";
-    progress.classList.add("hidden");
-  } else if(d.stateCode===3) {
-    btn.disabled=true;
-    btn.textContent="Calibration en cours...";
-    desc.textContent="Acquisition automatique des mesures.";
-    progress.classList.remove("hidden");
-    setText("calibrationProgress",d.calibrationCount+" / 100");
-    setText("calibrationPercent",d.calibrationCount+" %");
-    document.getElementById("calibrationBar").style.width=d.calibrationCount+"%";
-  } else if(d.stateCode===4) {
-    btn.disabled=false;
-    btn.textContent="Recalibrer le capteur";
-    desc.textContent="Tu peux lancer une nouvelle calibration si les conditions de fumage ont changé.";
-    progress.classList.add("hidden");
-  }
-
-  setText("technicalState",d.state);
-  setText("technicalMQ2",d.mq2);
-  setText("technicalThreshold",d.threshold);
-  setText("technicalAverage",d.calibrationAverage.toFixed(1));
-  setText("technicalSamples",d.calibrationCount+" / 100");
-  setText("technicalAirTemp",d.dhtOK?d.airTemp.toFixed(1)+" °C":"Défaut");
-  setText("technicalHumidity",d.dhtOK?d.humidity.toFixed(1)+" %":"Défaut");
-  setText("technicalNetwork",d.wifiConnected?"Wi-Fi maison":"Hotspot de configuration");
-  setText("technicalIP",d.ip);
-  setText("lastUpdate","Dernière actualisation : maintenant");
-}
-
-let requestInProgress=false;
-
-async function refreshData() {
-  if(requestInProgress) return;
-  requestInProgress=true;
-
-  try {
-    const response=await fetch("/data",{cache:"no-store"});
-    if(!response.ok) throw new Error("Erreur serveur");
-    updateDashboard(await response.json());
-  } catch(e) {
-    setText("statusTitle","Connexion interrompue");
-    setText("statusDescription","Impossible de communiquer avec le fumoir.");
-    document.getElementById("mainStatus").className="card status alert";
-  } finally {
-    requestInProgress=false;
-  }
-}
-
-async function startCalibration() {
-  if(!confirm("Le fumoir produit-il actuellement une fumée satisfaisante ?")) return;
-  try {
-    const response=await fetch("/calibrate",{method:"POST"});
-    const result=await response.text();
-    if(!response.ok) {
-      alert(result);
-      return;
-    }
-    alert(result);
-    refreshData();
-  } catch(e) {
-    alert("Impossible de lancer la calibration.");
-  }
-}
-
-refreshData();
-setInterval(refreshData,1000);
-</script>
-</body>
-</html>
+let catalog=null,groupSelected=-1,foodSelected=-1;
+function el(id){return document.getElementById(id)}function show(id,on){el(id).classList.toggle('hidden',!on)}function txt(id,v){el(id).textContent=v}function tag(id,v,c){txt(id,v);el(id).className='tag '+(c||'')}
+function fmt(ms){let s=Math.floor(ms/1000),h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return h+' h '+m+' min'}
+async function post(url,body=''){try{await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});await refresh()}catch(e){alert('Communication impossible avec le fumoir.')}}
+async function loadFoods(){try{catalog=await (await fetch('/foods')).json();renderGroups()}catch(e){txt('groups','Catalogue indisponible')}}
+function renderGroups(){let root=el('groups');root.innerHTML='';catalog.cold_smoker.forEach((g,i)=>{let b=document.createElement('button');b.className='foodcard'+(i===groupSelected?' selected':'');b.innerHTML='<div class="foodicon">'+g.icon+'</div><div class="foodname">'+g.name+'</div><small>'+g.duration_hours.min+' à '+g.duration_hours.max+' h</small>';b.onclick=()=>selectGroup(i);root.appendChild(b)})}
+function selectGroup(i){groupSelected=i;foodSelected=-1;let g=catalog.cold_smoker[i];txt('groupTitle',g.icon+' '+g.name);txt('groupDescription',g.description);txt('durationText','Durée indicative : '+g.duration_hours.min+' à '+g.duration_hours.max+' h · Prêt dès '+g.duration_hours.min+' h');let root=el('foods');root.innerHTML='';g.foods.forEach((f,j)=>{let b=document.createElement('button');b.className='foodcard';b.textContent=f;b.onclick=()=>{foodSelected=j;[...root.children].forEach((x,k)=>x.classList.toggle('selected',k===j));el('foodContinue').disabled=false};root.appendChild(b)});show('foodDetail',true);renderGroups();el('foodContinue').disabled=true}
+async function chooseFood(){if(groupSelected<0||foodSelected<0)return;await post('/food/select','group='+groupSelected+'&food='+foodSelected)}
+function showStep(d){let pre=d.stateCode===5||d.stateCode===0;let run=d.stateCode===0&&d.preheatStatus===1;show('preheatOffer',d.stateCode===5);show('preheatRun',run);if(d.stateCode===5){let paused=d.preheatElapsed>0;txt('preheatOfferText',paused?'Conditionnement interrompu après '+fmt(d.preheatElapsed)+'. Tu peux reprendre là où tu en étais ou recommencer les 24 h depuis zéro.':'Conditionnement initial de 24 h du capteur MQ-2. Il peut être interrompu puis repris ultérieurement.');txt('preheatStartButton',paused?'Reprendre le conditionnement':'Lancer le conditionnement');show('preheatRestartButton',paused)}let step=d.stateCode===6?1:(d.stateCode===1||d.stateCode===2||d.stateCode===3||d.stateCode===7?2:3);show('stepPanel',!pre&&step!==3);show('foodStep',d.stateCode===6);show('calStep',d.stateCode===1||d.stateCode===2||d.stateCode===3||d.stateCode===7);show('dashboard',d.stateCode===4);if(!pre){txt('stepLabel','Étape '+step+' sur 2');for(let i=1;i<=2;i++)el('dot'+i).classList.toggle('active',i<=step)}if(d.stateCode===1||d.stateCode===7){show('calButton',true);show('calCancel',false);show('calProgressBox',false)}else if(d.stateCode===2||d.stateCode===3){show('calButton',false);show('calCancel',true);show('calProgressBox',true)}else{show('calButton',false);show('calCancel',false)}}
+function update(d){showStep(d);tag('wifi',d.clientNetwork==='hotspot'?'Hotspot':'Wi-Fi maison',d.clientNetwork==='hotspot'?'':'green');tag('wifiStatus',d.clientNetwork==='hotspot'?'Hotspot':'Wi-Fi maison',d.clientNetwork==='hotspot'?'':'green');if(d.stateCode===0&&d.preheatStatus===1){let p=Math.min(100,d.preheatElapsed/d.preheatTotal*100);txt('preheatPct',p.toFixed(1)+' %');txt('preheatLeft','Restant : '+fmt(d.preheatRemaining));el('preheatBar').style.width=p+'%';txt('preheatMq',d.mq2)}txt('calMq',d.mq2);txt('calThreshold',d.threshold>0?d.threshold:'Non défini');if(d.stateCode===2||d.stateCode===3){let p=d.stateCode===2?Math.min(100,d.calibrationElapsed/300000*100):Math.min(100,d.calibrationCount/100*100);txt('calProgress',d.stateCode===2?'Stabilisation':'Mesures '+d.calibrationCount+'/100');txt('calPercent',p.toFixed(0)+' %');el('calBar').style.width=p+'%'}
+if(d.stateCode===4){txt('temperature',d.temperatureAvailable?d.temperature.toFixed(1):'--.-');tag('temperatureStatus',d.temperatureOK?'Capteur OK':(d.temperatureAvailable?'Dernière valeur connue':'Défaut'),d.temperatureOK?'green':'red');tag('dsStatus',d.temperatureOK?'OK':(d.temperatureAvailable?'Dernière valeur connue':'Défaut'),d.temperatureOK?'green':'red');txt('mq2',d.mq2);txt('threshold',d.threshold>0?d.threshold:'---');txt('smokeText',d.mqFault?'Indisponible':(d.smokeAlert?'Insuffisante':'Suffisante'));tag('smokeStatus',d.mqFault?'Défaut':(d.smokeAlert?'Manque de fumée':'Niveau correct'),d.mqFault||d.smokeAlert?'red':'green');tag('mqStatus',d.mqFault?'Défaut':'OK',d.mqFault?'red':'green');let p=d.threshold>0?Math.min(100,d.mq2/(d.threshold*1.5)*100):0;el('smokeBar').style.width=p+'%';txt('variation',d.variation.toFixed(1));txt('foodName',d.foodLabel||'---');txt('smokeTotal',fmt(d.smokingTotal));txt('smokeRemaining',fmt(d.smokingRemaining));el('smokeTimerBar').style.width=(d.smokingTotal?100*(d.smokingTotal-d.smokingRemaining)/d.smokingTotal:0)+'%';tag('timerStatus',d.smokingRemaining===0?'Fumage terminé':(d.smokingPaused?'En pause, fumée insuffisante':'Fumage en cours'),d.smokingRemaining===0?'green':(d.smokingPaused?'':'green'));let title=d.smokingRemaining===0?'Fumage terminé':(d.sensorFault?'Défaut détecté':(d.smokeAlert?'Manque de fumée':(d.smokingPaused?'Fumage en pause':'Surveillance active')));txt('statusTitle',title);txt('statusDesc',d.smokingRemaining===0?'La durée de fumage prévue est terminée.':(d.smokingPaused?'Le compte à rebours est suspendu jusqu’au retour d’un niveau de fumée suffisant.':'Le niveau de fumée est surveillé. Le minuteur avance lorsque la fumée est suffisante.'));el('mainStatus').className='card status '+(d.sensorFault||d.smokeAlert?'alert':(d.smokingPaused?'wait':''));txt('technicalState',d.state);txt('technicalMQ2',d.mq2);txt('technicalThreshold',d.threshold);txt('technicalAverage',d.calibrationAverage.toFixed(2));txt('technicalSamples',d.calibrationCount);txt('technicalAirTemp',d.dhtOK?d.airTemp.toFixed(1)+' °C':'Défaut');txt('technicalHumidity',d.dhtOK?d.humidity.toFixed(1)+' %':'Défaut');txt('dsErrors',d.dsErrors);txt('technicalNetwork',d.clientNetwork==='hotspot'?'Hotspot':'Wi-Fi maison');txt('technicalIP',d.ip)}txt('lastUpdate','· '+new Date().toLocaleTimeString())}
+async function refresh(){try{let d=await (await fetch('/data')).json();update(d)}catch(e){txt('lastUpdate','· Déconnecté')}}
+loadFoods();refresh();setInterval(refresh,2000);
+</script></body></html>
 )rawliteral";
 
 // ============================================================
@@ -1499,106 +1372,43 @@ void handleRoot() {
 }
 
 void handleData() {
-
   String json = "{";
-
-  json += "\"state\":\"";
-  json += getStateName();
-  json += "\",";
-
-  json += "\"stateCode\":";
-  json += String(getStateCode());
-  json += ",";
-
-  json += "\"hotspot\":";
-  json += networkAvailable() ? "true" : "false";
-  json += ",";
-
-  json += "\"wifiConnected\":";
-  json += wifiConnected ? "true" : "false";
-  json += ",";
-
-  json += "\"fallbackAP\":";
-  json += fallbackAPActive ? "true" : "false";
-  json += ",";
-
-  json += "\"ip\":\"";
-
-  if (wifiConnected) {
-    json += WiFi.localIP().toString();
-  } else if (fallbackAPActive) {
-    json += WiFi.softAPIP().toString();
-  } else {
-    json += "Indisponible";
-  }
-
-  json += "\",";
-
-  json += "\"temperatureOK\":";
-  json += temperatureOK ? "true" : "false";
-  json += ",";
-
-  json += "\"temperature\":";
-  json += temperatureOK ? String(temperature, 2) : "0";
-  json += ",";
-
-  json += "\"mq2\":";
-  json += String(mq2Raw);
-  json += ",";
-
-  json += "\"threshold\":";
-  json += String(smokeThreshold);
-  json += ",";
-
-  json += "\"variation\":";
-  json += String(smokeVariation, 2);
-  json += ",";
-
-  json += "\"smokeAlert\":";
-  json += smokeAlert ? "true" : "false";
-  json += ",";
-
-  json += "\"mqFault\":";
-  json += mq2SensorFault ? "true" : "false";
-  json += ",";
-
-  json += "\"sensorFault\":";
-  json += hasSensorFault() ? "true" : "false";
-  json += ",";
-
-  json += "\"calibrationCount\":";
-  json += String(calibrationCount);
-  json += ",";
-
-  json += "\"calibrationAverage\":";
-  json += String(calibrationAverage, 2);
-  json += ",";
-
-  json += "\"preheatElapsed\":";
-  json += String((unsigned long)preheatElapsed);
-  json += ",";
-
-  json += "\"preheatRemaining\":";
-  json += String((unsigned long)getPreheatRemaining());
-  json += ",";
-
-  json += "\"preheatTotal\":";
-  json += String((unsigned long)INITIAL_PREHEAT_MS);
-  json += ",";
-
-  json += "\"dhtOK\":";
-  json += dhtOK ? "true" : "false";
-  json += ",";
-
-  json += "\"airTemp\":";
-  json += dhtOK ? String(airTemperature, 1) : "0";
-  json += ",";
-
-  json += "\"humidity\":";
-  json += dhtOK ? String(airHumidity, 1) : "0";
-
-  json += "}";
-
+  json += "\"state\":\"" + String(getStateName()) + "\",";
+  json += "\"stateCode\":" + String(getStateCode()) + ",";
+  json += "\"preheatStatus\":" + String((uint8_t)preheatStatus) + ",";
+  json += "\"preheatElapsed\":" + String((unsigned long)preheatElapsed) + ",";
+  json += "\"preheatRemaining\":" + String((unsigned long)getPreheatRemaining()) + ",";
+  json += "\"preheatTotal\":" + String((unsigned long)INITIAL_PREHEAT_MS) + ",";
+  json += "\"wifiConnected\":" + String(wifiConnected ? "true":"false") + ",";
+  json += "\"fallbackAP\":" + String(fallbackAPActive ? "true":"false") + ",";
+  // Le mode affiché dépend du réseau utilisé par le navigateur qui appelle /data.
+  IPAddress clientIP = server.client().remoteIP();
+  IPAddress apIP = WiFi.softAPIP();
+  bool clientOnHotspot = fallbackAPActive &&
+      clientIP[0] == apIP[0] && clientIP[1] == apIP[1] && clientIP[2] == apIP[2];
+  json += "\"clientNetwork\":\"" + String(clientOnHotspot ? "hotspot" : "home") + "\",";
+  json += "\"ip\":\"" + String(wifiConnected ? WiFi.localIP().toString() : WiFi.softAPIP().toString()) + "\",";
+  json += "\"temperatureOK\":" + String(temperatureOK ? "true":"false") + ",";
+  json += "\"temperatureAvailable\":" + String(hasLastValidTemperature ? "true":"false") + ",";
+  json += "\"temperature\":" + String(hasLastValidTemperature ? temperature : 0.0, 2) + ",";
+  json += "\"dsErrors\":" + String(dsErrors) + ",";
+  json += "\"mq2\":" + String(mq2Raw) + ",";
+  json += "\"threshold\":" + String(smokeThreshold) + ",";
+  json += "\"variation\":" + String(smokeVariation,2) + ",";
+  json += "\"smokeAlert\":" + String(smokeAlert ? "true":"false") + ",";
+  json += "\"mqFault\":" + String(mq2SensorFault ? "true":"false") + ",";
+  json += "\"sensorFault\":" + String(hasSensorFault() ? "true":"false") + ",";
+  json += "\"calibrationCount\":" + String(calibrationCount) + ",";
+  json += "\"calibrationAverage\":" + String(calibrationAverage,2) + ",";
+  json += "\"calibrationElapsed\":" + String((unsigned long)(systemState==STABILIZATION ? millis()-calibrationStartTime : 0)) + ",";
+  json += "\"dhtOK\":" + String(dhtOK ? "true":"false") + ",";
+  json += "\"airTemp\":" + String(dhtOK ? airTemperature : 0.0,1) + ",";
+  json += "\"humidity\":" + String(dhtOK ? airHumidity : 0.0,1) + ",";
+  json += "\"smokingActive\":" + String(smokingActive ? "true":"false") + ",";
+  json += "\"smokingPaused\":" + String(smokingPaused ? "true":"false") + ",";
+  json += "\"smokingRemaining\":" + String(smokingRemainingMs) + ",";
+  json += "\"smokingTotal\":" + String(smokingTotalMs) + ",";
+  json += "\"foodLabel\":\"" + String(selectedFoodLabel) + "\"}";
   server.send(200, "application/json", json);
 }
 
@@ -1629,22 +1439,43 @@ void handleCalibration() {
 }
 
 // ============================================================
+// 22 bis. ACTIONS DES ETAPES
+// ============================================================
+
+void handlePreheatStart() { if (preheatStatus == PREHEAT_PENDING) { startPreheat(); server.send(200,"text/plain","OK"); } else server.send(409,"text/plain","Déjà traité"); }
+void handlePreheatSkip() { skipPreheat(); server.send(200,"text/plain","OK"); }
+void handlePreheatAbort() { interruptPreheat(); server.send(200,"text/plain","OK"); }
+void handlePreheatRestart() { restartPreheat(); server.send(200,"text/plain","OK"); }
+void handleFoodSelect() {
+  if (!server.hasArg("group") || !server.hasArg("food")) { server.send(400,"text/plain","Choix manquant"); return; }
+  int g=server.arg("group").toInt(), f=server.arg("food").toInt();
+  JsonDocument doc; if (!loadFoodCatalog(doc)) { server.send(500,"text/plain","Catalogue invalide"); return; }
+  JsonArray groups=doc["cold_smoker"].as<JsonArray>();
+  if (g<0 || g>=groups.size()) { server.send(400,"text/plain","Groupe invalide"); return; }
+  JsonArray foods=groups[g]["foods"].as<JsonArray>();
+  if (f<0 || f>=foods.size()) { server.send(400,"text/plain","Aliment invalide"); return; }
+  selectedFoodGroup=g; selectedFoodIndex=f; updateSelectedFoodLabel(); smokingActive=false; smokingPaused=true; smokingRemainingMs=0; smokingTotalMs=0;
+  systemState=WAIT_CALIBRATION; saveEEPROM(); server.send(200,"text/plain","OK");
+}
+void handleFoodBack() {
+  smokingActive=false; smokingPaused=true; smokingRemainingMs=0; smokingTotalMs=0;
+  systemState=FOOD_SELECTION; saveEEPROM(); server.send(200,"text/plain","OK");
+}
+void handleCalibrationCancel() { abortCalibration("Annulee par utilisateur"); server.send(200,"text/plain","OK"); }
+void handleFoods() { JsonDocument doc; if(!loadFoodCatalog(doc)){server.send(500,"application/json","{}");return;} String out; serializeJson(doc,out); server.send(200,"application/json",out); }
+
+// ============================================================
 // 23. SERVEUR WEB : CONFIGURATION WIFI
 // ============================================================
 
 void handleWiFiPage() {
-
   String page = FPSTR(WIFI_PAGE);
-
-  String currentSSID = wifiConfig.ssid;
-
-  page.replace("%SSID%", currentSSID);
-
-  server.send(
-    200,
-    "text/html; charset=utf-8",
-    page
-  );
+  page.replace("%SSID%", String(wifiConfig.ssid));
+  if (strlen(wifiConfig.ssid) > 0) {
+    page.replace("</form>", "</form><form method='POST' action='/forgetwifi' onsubmit=\"return confirm('Oublier les identifiants Wi-Fi ?')\"><button type='submit' class='danger'>Oublier le Wi-Fi</button></form>");
+  }
+  page.replace("</style>", ".danger{background:#b83232;color:white;border:0;border-radius:10px;padding:14px;width:100%;font-weight:bold;min-height:48px}</style>");
+  server.send(200, "text/html; charset=utf-8", page);
 }
 
 void handleSaveWiFi() {
@@ -1740,13 +1571,23 @@ p{color:#788493;line-height:1.5;font-size:14px}
   Serial.println();
   Serial.println("[WIFI] Nouvelle configuration recue");
 
-  Serial.print("[WIFI] Nouveau SSID : ");
-  Serial.println(wifiConfig.ssid);
 
   // Laisse le temps au navigateur de recevoir la réponse.
   // La connexion sera lancée dans loop().
   wifiConnectionAttempted = false;
   lastWiFiRetry = millis() - WIFI_RETRY_INTERVAL_MS;
+}
+
+void handleForgetWiFi() {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false);
+  if (mdnsStarted) { MDNS.end(); mdnsStarted=false; }
+  memset(&wifiConfig,0,sizeof(wifiConfig));
+  WiFiConfig emptyConfig; memset(&emptyConfig,0,sizeof(emptyConfig));
+  EEPROM.put(WIFI_CONFIG_OFFSET,emptyConfig); EEPROM.commit();
+  wifiConnected=false; wifiConnectionAttempted=false; wifiConnectStart=0; lastWiFiRetry=millis();
+  startFallbackAP();
+  server.send(200,"text/html; charset=utf-8", "<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Wi-Fi oublié</title><style>body{font-family:Arial;background:#f3f5f8;padding:20px}.card{max-width:460px;margin:40px auto;background:white;padding:24px;border-radius:14px}a,button{display:block;padding:14px;background:#253447;color:white;text-align:center;border-radius:10px;text-decoration:none}</style><div class='card'><h2>Wi-Fi oublié</h2><p>Reconnecte-toi au hotspot HOTSPOT_SMOKER, puis ouvre 192.168.4.1.</p></div>");
 }
 
 // ============================================================
@@ -1758,6 +1599,15 @@ void configureWebServer() {
   server.on("/", HTTP_GET, handleRoot);
 
   server.on("/data", HTTP_GET, handleData);
+  server.on("/foods", HTTP_GET, handleFoods);
+  server.on("/preheat/start", HTTP_POST, handlePreheatStart);
+  server.on("/preheat/skip", HTTP_POST, handlePreheatSkip);
+  server.on("/preheat/abort", HTTP_POST, handlePreheatAbort);
+  server.on("/preheat/restart", HTTP_POST, handlePreheatRestart);
+  server.on("/food/select", HTTP_POST, handleFoodSelect);
+  server.on("/food/back", HTTP_POST, handleFoodBack);
+  server.on("/calibrate/cancel", HTTP_POST, handleCalibrationCancel);
+  server.on("/forgetwifi", HTTP_POST, handleForgetWiFi);
 
   server.on(
     "/calibrate",
@@ -1820,12 +1670,17 @@ void setup() {
   // DS18B20
   ds18b20.begin();
   ds18b20.setWaitForConversion(false);
+  ds18b20.setResolution(10);
+  dsAddressValid = ds18b20.getAddress(dsAddress, 0);
+  if (dsAddressValid) Serial.println("[DS18B20] Adresse detectee");
+  else Serial.println("[DS18B20] Sonde non detectee au demarrage");
 
   // DHT22
   dht.begin();
 
   // EEPROM : données système et configuration Wi-Fi
   loadEEPROM();
+  updateSelectedFoodLabel();
   loadWiFiConfig();
 
   // Temporisations
@@ -1833,6 +1688,8 @@ void setup() {
 
   lastPreheatUpdate = now;
   lastEEPROMSave = now;
+  lastSmokingTick = now;
+  lastSmokingSave = now;
 
   lastTemperatureRequest = now - DS18B20_INTERVAL_MS;
   lastMQ2Read = now - MQ2_INTERVAL_MS;
@@ -1865,11 +1722,12 @@ void setup() {
   configureWebServer();
 
   // Premiere conversion DS18B20
-  ds18b20.requestTemperatures();
-
-  lastTemperatureRequest = millis();
-  temperatureRequestTime = millis();
-  dsConversionPending = true;
+  if (dsAddressValid) {
+    ds18b20.requestTemperatures();
+    lastTemperatureRequest = millis();
+    temperatureRequestTime = millis();
+    dsConversionPending = true;
+  }
 
   Serial.println();
   Serial.println("[SYSTEME] Initialisation terminee");
@@ -1913,6 +1771,9 @@ void loop() {
 
   // Calibration
   updateCalibration();
+
+  // Minuteur de fumage (géré côté NodeMCU)
+  updateSmokingTimer();
 
   // LEDs
   updateLEDs();
