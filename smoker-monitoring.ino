@@ -196,7 +196,7 @@ bool hasLastValidTemperature = false;
 // Fumage
 uint8_t selectedFoodGroup = 0;
 uint8_t selectedFoodIndex = 0;
-uint8_t selectedSmokingDurationHours = 0; // 0 = valeur par défaut de la catégorie
+uint8_t selectedSmokingDurationHours = 0; // durée choisie : heures ou minutes selon la catégorie (0 = défaut)
 char selectedFoodLabel[80] = "";
 uint32_t smokingTotalMs = 0;
 uint32_t smokingRemainingMs = 0;
@@ -930,7 +930,8 @@ const char FOOD_JSON[] PROGMEM = R"foodjson(
 {"name":"Viandes","icon":"🥩","description":"Pièces salées au préalable, qui demandent un fumage long.","foods":["Magret de canard","Jambon","Lard","Saucisson"],"duration_hours":{"min":12,"max":48}},
 {"name":"Fromages","icon":"🧀","description":"Pâtes fermes qui absorbent la fumée en surface.","foods":["Cheddar","Gouda","Emmental","Mozzarella"],"duration_hours":{"min":1,"max":4}},
 {"name":"Produits laitiers gras","icon":"🧈","description":"Fragiles, à fumer très brièvement et très au froid.","foods":["Beurre","Crème épaisse"],"duration_hours":{"min":1,"max":2}},
-{"name":"Autres","icon":"🥚","description":"Petits produits qui prennent vite le goût de fumé.","foods":["Œufs durs","Tomates","Ail","Noix","Sel"],"duration_hours":{"min":1,"max":4}}
+{"name":"Autres","icon":"🥚","description":"Petits produits qui prennent vite le goût de fumé.","foods":["Œufs durs","Tomates","Ail","Noix","Sel"],"duration_hours":{"min":1,"max":4}},
+{"name":"Extra","icon":"✨","description":"Aliments spéciaux avec une durée de fumage personnalisée en minutes.","foods":["Gloubiboulga"],"duration_minutes":{"min":1,"max":5}}
 ]})foodjson";
 
 bool loadFoodCatalog(JsonDocument& doc) {
@@ -983,14 +984,19 @@ void startSmokingTimer() {
   JsonObject group;
   const char* foodName = nullptr;
   if (!getSelectedFood(doc, group, foodName)) return;
-  JsonObject duration = group["duration_hours"].as<JsonObject>();
-  uint32_t minHours = duration["min"] | 0;
-  uint32_t maxHours = duration["max"] | 0;
-  if (maxHours == 0) return;
-  uint32_t chosenHours = selectedSmokingDurationHours;
-  if (chosenHours < minHours || chosenHours > maxHours) chosenHours = maxHours;
-  selectedSmokingDurationHours = (uint8_t)chosenHours;
-  smokingTotalMs = chosenHours * 3600000UL;
+  bool durationInMinutes = group["duration_minutes"].is<JsonObject>();
+  JsonObject duration = durationInMinutes
+      ? group["duration_minutes"].as<JsonObject>()
+      : group["duration_hours"].as<JsonObject>();
+  uint32_t minDuration = duration["min"] | 0;
+  uint32_t maxDuration = duration["max"] | 0;
+  if (maxDuration == 0) return;
+  uint32_t chosenDuration = selectedSmokingDurationHours;
+  if (chosenDuration < minDuration || chosenDuration > maxDuration) chosenDuration = maxDuration;
+  selectedSmokingDurationHours = (uint8_t)chosenDuration;
+  smokingTotalMs = durationInMinutes
+      ? chosenDuration * 60000UL
+      : chosenDuration * 3600000UL;
   if (smokingRemainingMs == 0 || !smokingActive) smokingRemainingMs = smokingTotalMs;
   smokingActive = true;
   smokingPaused = true;
@@ -1210,9 +1216,9 @@ function el(id){return document.getElementById(id)}function show(id,on){el(id).c
 function fmt(ms){let s=Math.floor(ms/1000),h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return h+' h '+m+' min'}
 async function post(url,body=''){try{await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});await refresh()}catch(e){alert('Communication impossible avec le fumoir.')}}
 async function loadFoods(){try{catalog=await (await fetch('/foods')).json();renderGroups()}catch(e){txt('groups','Catalogue indisponible')}}
-function renderGroups(){let root=el('groups');root.innerHTML='';catalog.cold_smoker.forEach((g,i)=>{let b=document.createElement('button');b.className='foodcard'+(i===groupSelected?' selected':'');b.innerHTML='<div class="foodicon">'+g.icon+'</div><div class="foodname">'+g.name+'</div><small>'+g.duration_hours.min+' à '+g.duration_hours.max+' h</small>';b.onclick=()=>selectGroup(i);root.appendChild(b)})}
-function selectGroup(i){groupSelected=i;foodSelected=-1;let g=catalog.cold_smoker[i];txt('groupTitle',g.icon+' '+g.name);txt('groupDescription',g.description);let slider=el('durationSlider');slider.min=g.duration_hours.min;slider.max=g.duration_hours.max;slider.value=g.duration_hours.max;txt('durationText','Réglage possible : '+g.duration_hours.min+' à '+g.duration_hours.max+' heures.');updateDurationLabel();show('durationControl',true);let root=el('foods');root.innerHTML='';g.foods.forEach((f,j)=>{let b=document.createElement('button');b.className='foodcard';b.textContent=f;b.onclick=()=>{foodSelected=j;[...root.children].forEach((x,k)=>x.classList.toggle('selected',k===j));el('foodContinue').disabled=false};root.appendChild(b)});show('foodDetail',true);renderGroups();el('foodContinue').disabled=true}
-function updateDurationLabel(){txt('durationValue',el('durationSlider').value+' h')}
+function renderGroups(){let root=el('groups');root.innerHTML='';catalog.cold_smoker.forEach((g,i)=>{let d=g.duration_minutes||g.duration_hours,unit=g.duration_minutes?'min':'h';let b=document.createElement('button');b.className='foodcard'+(i===groupSelected?' selected':'');b.innerHTML='<div class="foodicon">'+g.icon+'</div><div class="foodname">'+g.name+'</div><small>'+d.min+' à '+d.max+' '+unit+'</small>';b.onclick=()=>selectGroup(i);root.appendChild(b)})}
+function selectGroup(i){groupSelected=i;foodSelected=-1;let g=catalog.cold_smoker[i],d=g.duration_minutes||g.duration_hours,unit=g.duration_minutes?'minutes':'heures';txt('groupTitle',g.icon+' '+g.name);txt('groupDescription',g.description);let slider=el('durationSlider');slider.min=d.min;slider.max=d.max;slider.value=d.max;txt('durationText','Réglage possible : '+d.min+' à '+d.max+' '+unit+'.');updateDurationLabel();show('durationControl',true);let root=el('foods');root.innerHTML='';g.foods.forEach((f,j)=>{let b=document.createElement('button');b.className='foodcard';b.textContent=f;b.onclick=()=>{foodSelected=j;[...root.children].forEach((x,k)=>x.classList.toggle('selected',k===j));el('foodContinue').disabled=false};root.appendChild(b)});show('foodDetail',true);renderGroups();el('foodContinue').disabled=true}
+function updateDurationLabel(){let g=catalog.cold_smoker[groupSelected];txt('durationValue',el('durationSlider').value+(g.duration_minutes?' min':' h'))}
 async function chooseFood(){if(groupSelected<0||foodSelected<0)return;await post('/food/select','group='+groupSelected+'&food='+foodSelected+'&duration='+el('durationSlider').value)}
 function showStep(d){let pre=d.stateCode===5||d.stateCode===0;let run=d.stateCode===0&&d.preheatStatus===1;show('preheatOffer',d.stateCode===5);show('preheatRun',run);if(d.stateCode===5){let paused=d.preheatElapsed>0;txt('preheatOfferText',paused?'Conditionnement interrompu après '+fmt(d.preheatElapsed)+'. Tu peux reprendre là où tu en étais ou recommencer les 24 h depuis zéro.':'Conditionnement initial de 24 h du capteur MQ-2. Il peut être interrompu puis repris ultérieurement.');txt('preheatStartButton',paused?'Reprendre le conditionnement':'Lancer le conditionnement');show('preheatRestartButton',paused)}let step=d.stateCode===6?1:(d.stateCode===1||d.stateCode===2||d.stateCode===3||d.stateCode===7?2:3);show('stepPanel',!pre&&step!==3);show('foodStep',d.stateCode===6);show('calStep',d.stateCode===1||d.stateCode===2||d.stateCode===3||d.stateCode===7);show('dashboard',d.stateCode===4);if(!pre){txt('stepLabel','Étape '+step+' sur 2');for(let i=1;i<=2;i++)el('dot'+i).classList.toggle('active',i<=step)}if(d.stateCode===1||d.stateCode===7){show('calButton',true);show('calCancel',false);show('calProgressBox',false)}else if(d.stateCode===2||d.stateCode===3){show('calButton',false);show('calCancel',true);show('calProgressBox',true)}else{show('calButton',false);show('calCancel',false)}}
 function update(d){showStep(d);tag('wifi',d.clientNetwork==='hotspot'?'Hotspot':'Wi-Fi maison',d.clientNetwork==='hotspot'?'':'green');tag('wifiStatus',d.clientNetwork==='hotspot'?'Hotspot':'Wi-Fi maison',d.clientNetwork==='hotspot'?'':'green');if(d.stateCode===0&&d.preheatStatus===1){let p=Math.min(100,d.preheatElapsed/d.preheatTotal*100);txt('preheatPct',p.toFixed(1)+' %');txt('preheatLeft','Restant : '+fmt(d.preheatRemaining));el('preheatBar').style.width=p+'%';txt('preheatMq',d.mq2)}txt('calMq',d.mq2);txt('calThreshold',d.threshold>0?d.threshold:'Non défini');if(d.stateCode===2||d.stateCode===3){let p=d.stateCode===2?Math.min(100,d.calibrationElapsed/300000*100):Math.min(100,d.calibrationCount/100*100);txt('calProgress',d.stateCode===2?'Stabilisation':'Mesures '+d.calibrationCount+'/100');txt('calPercent',p.toFixed(0)+' %');el('calBar').style.width=p+'%'}
@@ -1435,11 +1441,14 @@ void handleFoodSelect() {
   if (g<0 || g>=groups.size()) { server.send(400,"text/plain","Groupe invalide"); return; }
   JsonArray foods=groups[g]["foods"].as<JsonArray>();
   if (f<0 || f>=foods.size()) { server.send(400,"text/plain","Aliment invalide"); return; }
-  JsonObject duration=groups[g]["duration_hours"].as<JsonObject>();
-  int minHours=duration["min"] | 1, maxHours=duration["max"] | 1;
-  int chosenHours=server.hasArg("duration") ? server.arg("duration").toInt() : maxHours;
-  if (chosenHours<minHours || chosenHours>maxHours) { server.send(400,"text/plain","Durée invalide pour cette catégorie"); return; }
-  selectedFoodGroup=g; selectedFoodIndex=f; selectedSmokingDurationHours=(uint8_t)chosenHours;
+  bool durationInMinutes = groups[g]["duration_minutes"].is<JsonObject>();
+  JsonObject duration = durationInMinutes
+      ? groups[g]["duration_minutes"].as<JsonObject>()
+      : groups[g]["duration_hours"].as<JsonObject>();
+  int minDuration=duration["min"] | 1, maxDuration=duration["max"] | 1;
+  int chosenDuration=server.hasArg("duration") ? server.arg("duration").toInt() : maxDuration;
+  if (chosenDuration<minDuration || chosenDuration>maxDuration || chosenDuration>255) { server.send(400,"text/plain","Durée invalide pour cette catégorie"); return; }
+  selectedFoodGroup=g; selectedFoodIndex=f; selectedSmokingDurationHours=(uint8_t)chosenDuration;
   updateSelectedFoodLabel(); smokingActive=false; smokingPaused=true; smokingRemainingMs=0; smokingTotalMs=0;
   systemState=WAIT_CALIBRATION; saveEEPROM(); server.send(200,"text/plain","OK");
 }
