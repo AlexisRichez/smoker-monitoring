@@ -21,7 +21,7 @@ const char* AP_PASSWORD = "Smoker2026";
 
 // Adresse mDNS
 const char* MDNS_HOSTNAME = "smoker";
-const char* FOOD_CATALOG_URL = "https://raw.githubusercontent.com/AlexisRichez/smoker-monitoring/refs/heads/main/foods.json";
+const char* FOOD_CATALOG_URL = "https://raw.githubusercontent.com/AlexisRichez/smoker-monitoring/main/foods.json";
 
 // Temporisations Wi-Fi
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 20000UL;
@@ -953,15 +953,93 @@ void updateCalibration() {
 // ============================================================
 
 const char FOOD_JSON[] PROGMEM = R"foodjson(
-{"cold_smoker":[
-{"name":"Poissons gras","icon":"🐟","description":"Chair riche en huile, qui prend très bien la fumée.","foods":["Saumon","Truite","Hareng","Maquereau","Anguille"],"duration_hours":{"min":6,"max":12}},
-{"name":"Poissons blancs","icon":"🐟","description":"Chair maigre et délicate, à fumer plus doucement.","foods":["Cabillaud","Haddock","Lieu noir","Merlan"],"duration_hours":{"min":4,"max":8}},
-{"name":"Viandes","icon":"🥩","description":"Pièces salées au préalable, qui demandent un fumage long.","foods":["Magret de canard","Jambon","Lard","Saucisson"],"duration_hours":{"min":12,"max":48}},
-{"name":"Fromages","icon":"🧀","description":"Pâtes fermes qui absorbent la fumée en surface.","foods":["Cheddar","Gouda","Emmental","Mozzarella"],"duration_hours":{"min":1,"max":4}},
-{"name":"Produits laitiers gras","icon":"🧈","description":"Fragiles, à fumer très brièvement et très au froid.","foods":["Beurre","Crème épaisse"],"duration_hours":{"min":1,"max":2}},
-{"name":"Autres","icon":"🥚","description":"Petits produits qui prennent vite le goût de fumé.","foods":["Œufs durs","Tomates","Ail","Noix","Sel"],"duration_hours":{"min":1,"max":4}},
-{"name":"Extra","icon":"✨","description":"Aliments spéciaux avec une durée de fumage personnalisée en minutes.","foods":["Gloubiboulga"],"duration_minutes":{"min":1,"max":5}}
-]})foodjson";
+{"cold_smoker":[{"name":"Poissons gras","icon":"🐟","description":"Chair riche en huile, qui prend très bien la fumée.","foods":[{"name":"Saumon","duration_hours":{"min":6,"max":12}},{"name":"Truite","duration_hours":{"min":6,"max":12}},{"name":"Hareng","duration_hours":{"min":6,"max":12}},{"name":"Maquereau","duration_hours":{"min":6,"max":12}},{"name":"Anguille","duration_hours":{"min":6,"max":12}}]},{"name":"Poissons blancs","icon":"🐟","description":"Chair maigre et délicate, à fumer plus doucement.","foods":[{"name":"Cabillaud","duration_hours":{"min":4,"max":8}},{"name":"Haddock","duration_hours":{"min":4,"max":8}},{"name":"Lieu noir","duration_hours":{"min":4,"max":8}},{"name":"Merlan","duration_hours":{"min":4,"max":8}}]},{"name":"Viandes","icon":"🥩","description":"Pièces salées au préalable, qui demandent un fumage long.","foods":[{"name":"Magret de canard","duration_hours":{"min":12,"max":48}},{"name":"Jambon","duration_hours":{"min":12,"max":48}},{"name":"Lard","duration_hours":{"min":12,"max":48}},{"name":"Saucisson","duration_hours":{"min":12,"max":48}}]},{"name":"Fromages","icon":"🧀","description":"Pâtes fermes qui absorbent la fumée en surface.","foods":[{"name":"Cheddar","duration_hours":{"min":1,"max":4}},{"name":"Gouda","duration_hours":{"min":1,"max":4}},{"name":"Emmental","duration_hours":{"min":1,"max":4}},{"name":"Mozzarella","duration_hours":{"min":1,"max":4}}]},{"name":"Produits laitiers gras","icon":"🧈","description":"Fragiles, à fumer très brièvement et très au froid.","foods":[{"name":"Beurre","duration_hours":{"min":1,"max":2}},{"name":"Crème épaisse","duration_hours":{"min":1,"max":2}}]},{"name":"Autres","icon":"🥚","description":"Petits produits qui prennent vite le goût de fumé.","foods":[{"name":"Œufs durs","duration_hours":{"min":1,"max":4}},{"name":"Tomates","duration_hours":{"min":1,"max":4}},{"name":"Ail","duration_hours":{"min":1,"max":4}},{"name":"Noix","duration_hours":{"min":1,"max":4}},{"name":"Sel","duration_hours":{"min":1,"max":4}}]},{"name":"Extra","icon":"✨","description":"Aliments spéciaux avec une durée de fumage personnalisée en minutes.","foods":[{"name":"Gloubiboulga","duration_minutes":{"min":1,"max":5}}]}]})foodjson";
+
+// Filtre ArduinoJson : ne charge en RAM que les champs necessaires au controle
+// et au choix de l'aliment. Les descriptions ne sont pas necessaires ici.
+void configureFoodCatalogFilter(JsonDocument& filter) {
+  filter["cold_smoker"][0]["name"] = true;
+  filter["cold_smoker"][0]["icon"] = true;
+  filter["cold_smoker"][0]["description"] = true;
+  filter["cold_smoker"][0]["foods"][0]["name"] = true;
+  filter["cold_smoker"][0]["foods"][0]["duration_hours"]["min"] = true;
+  filter["cold_smoker"][0]["foods"][0]["duration_hours"]["max"] = true;
+  filter["cold_smoker"][0]["foods"][0]["duration_minutes"]["min"] = true;
+  filter["cold_smoker"][0]["foods"][0]["duration_minutes"]["max"] = true;
+}
+
+bool isFoodCatalogStructureValid(JsonDocument& doc) {
+  JsonArray groups = doc["cold_smoker"].as<JsonArray>();
+  if (groups.isNull() || groups.size() == 0) {
+    Serial.println("[FOOD] Validation : tableau 'cold_smoker' absent ou vide");
+    return false;
+  }
+
+  for (size_t groupIndex = 0; groupIndex < groups.size(); groupIndex++) {
+    JsonObject group = groups[groupIndex].as<JsonObject>();
+    if (group.isNull()) {
+      Serial.printf("[FOOD] Validation : categorie %u n'est pas un objet\n", (unsigned)groupIndex);
+      return false;
+    }
+
+    JsonArray foods = group["foods"].as<JsonArray>();
+    if (!group["name"].is<const char*>() || foods.isNull() || foods.size() == 0) {
+      Serial.printf("[FOOD] Validation : categorie %u sans nom ou sans aliments\n", (unsigned)groupIndex);
+      return false;
+    }
+
+    for (size_t foodIndex = 0; foodIndex < foods.size(); foodIndex++) {
+      JsonObject food = foods[foodIndex].as<JsonObject>();
+      if (food.isNull() || !food["name"].is<const char*>()) {
+        Serial.printf("[FOOD] Validation : aliment %u de la categorie %u sans nom ou invalide\n",
+                      (unsigned)foodIndex, (unsigned)groupIndex);
+        return false;
+      }
+
+      bool hasMinutes = food["duration_minutes"].is<JsonObject>();
+      bool hasHours = food["duration_hours"].is<JsonObject>();
+      if (hasMinutes == hasHours) {
+        Serial.printf("[FOOD] Validation : duree absente ou ambigue pour '%s'\n", food["name"].as<const char*>());
+        return false;
+      }
+
+      JsonObject duration = hasMinutes
+          ? food["duration_minutes"].as<JsonObject>()
+          : food["duration_hours"].as<JsonObject>();
+      JsonVariant minValueJson = duration["min"];
+      JsonVariant maxValueJson = duration["max"];
+
+      // Les plages autorisees tiennent dans un entier 32 bits signe.
+      // On accepte les representations entieres signees ou non signees.
+      bool minIsInteger = minValueJson.is<int>() || minValueJson.is<unsigned int>() ||
+                          minValueJson.is<long>() || minValueJson.is<unsigned long>();
+      bool maxIsInteger = maxValueJson.is<int>() || maxValueJson.is<unsigned int>() ||
+                          maxValueJson.is<long>() || maxValueJson.is<unsigned long>();
+      if (!minIsInteger || !maxIsInteger) {
+        Serial.printf("[FOOD] Validation : min/max non entiers pour '%s'\n", food["name"].as<const char*>());
+        return false;
+      }
+
+      long minValue = minValueJson.as<long>();
+      long maxValue = maxValueJson.as<long>();
+      if (minValue <= 0 || maxValue < minValue) {
+        Serial.printf("[FOOD] Validation : plage min/max incoherente pour '%s' (min=%ld, max=%ld)\n",
+                      food["name"].as<const char*>(), minValue, maxValue);
+        return false;
+      }
+
+      long limit = hasMinutes ? 65535L : 1092L;
+      if (maxValue > limit) {
+        Serial.printf("[FOOD] Validation : duree maximale trop grande pour '%s' (max=%ld, limite=%ld)\n",
+                      food["name"].as<const char*>(), maxValue, limit);
+        return false;
+      }
+    }
+  }
+
+  Serial.printf("[FOOD] Validation OK : %u categories\n", (unsigned)groups.size());
+  return true;
+}
 
 void updateFoodCatalogFromInternet() {
   externalFoodCatalogUpdated = false;
@@ -977,24 +1055,65 @@ void updateFoodCatalogFromInternet() {
   secureClient.setInsecure();
 
   HTTPClient http;
-  http.setTimeout(8000);
+  http.setTimeout(15000);
+  http.setReuse(false);
+  http.useHTTP10(true);
+  http.setUserAgent("ESP8266-Smoker-Monitor/1.0");
   if (!http.begin(secureClient, FOOD_CATALOG_URL)) {
     Serial.println("[FOOD] Impossible d'initialiser la connexion HTTPS : catalogue integre conserve");
     return;
   }
 
   int httpCode = http.GET();
+  int announcedSize = http.getSize();
+  Serial.printf("[FOOD] Reponse HTTP : %d, taille annoncee : %d octets\n", httpCode, announcedSize);
+
   if (httpCode == HTTP_CODE_OK) {
-    String payload = http.getString();
-    JsonDocument validationDoc;
-    DeserializationError err = deserializeJson(validationDoc, payload);
-    if (!err && validationDoc["cold_smoker"].is<JsonArray>() &&
-        validationDoc["cold_smoker"].as<JsonArray>().size() > 0) {
-      externalFoodJson = payload;
+    // Ne pas utiliser http.getString() : sur ESP8266, une String de 4,6 Ko
+    // peut echouer si le tas est fragmente ou si la RAM libre est insuffisante.
+    // ArduinoJson lit directement le flux HTTPS et ne conserve que les champs utiles.
+    bool catalogValid = false;
+    {
+      JsonDocument validationDoc;
+      JsonDocument filter;
+      configureFoodCatalogFilter(filter);
+      Serial.printf("[FOOD] Memoire libre avant analyse : %u octets\n", ESP.getFreeHeap());
+
+      WiFiClient* stream = http.getStreamPtr();
+      if (stream == nullptr) {
+        Serial.println("[FOOD] Flux HTTP indisponible : catalogue integre conserve");
+      } else {
+        DeserializationError err = deserializeJson(
+          validationDoc, *stream, DeserializationOption::Filter(filter));
+
+        if (err) {
+          Serial.printf("[FOOD] Erreur de lecture JSON en flux : %s\n", err.c_str());
+          Serial.printf("[FOOD] Memoire libre apres erreur : %u octets\n", ESP.getFreeHeap());
+        } else {
+          catalogValid = isFoodCatalogStructureValid(validationDoc);
+          if (!catalogValid) {
+            Serial.println("[FOOD] Structure du catalogue invalide : catalogue integre conserve");
+          } else {
+            // On memorise uniquement le JSON filtre (noms, descriptions,
+            // icones et durees), beaucoup plus petit que la reponse brute.
+            externalFoodJson.reserve(3072);
+            serializeJson(validationDoc, externalFoodJson);
+            if (externalFoodJson.length() == 0) {
+              catalogValid = false;
+              Serial.println("[FOOD] Echec de stockage du catalogue filtre : catalogue integre conserve");
+            }
+          }
+        }
+      }
+    } // Les documents temporaires sont liberes ici.
+
+    Serial.printf("[FOOD] Memoire libre apres analyse : %u octets\n", ESP.getFreeHeap());
+    if (catalogValid) {
       externalFoodCatalogUpdated = true;
-      Serial.printf("[FOOD] Catalogue externe charge : %u octets\n", (unsigned)externalFoodJson.length());
+      Serial.printf("[FOOD] Catalogue externe charge : %u octets memorises\n", (unsigned)externalFoodJson.length());
     } else {
-      Serial.println("[FOOD] JSON invalide ou structure cold_smoker absente : catalogue integre conserve");
+      externalFoodJson = "";
+      Serial.println("[FOOD] Catalogue integre conserve");
     }
   } else {
     Serial.printf("[FOOD] Echec HTTP (%d) : catalogue integre conserve\n", httpCode);
@@ -1004,33 +1123,51 @@ void updateFoodCatalogFromInternet() {
 }
 
 bool loadFoodCatalog(JsonDocument& doc) {
+  JsonDocument filter;
+  configureFoodCatalogFilter(filter);
   DeserializationError err;
   if (externalFoodJson.length() > 0) {
-    err = deserializeJson(doc, externalFoodJson);
+    err = deserializeJson(doc, externalFoodJson, DeserializationOption::Filter(filter));
   } else {
-    err = deserializeJson(doc, FPSTR(FOOD_JSON));
+    err = deserializeJson(doc, FPSTR(FOOD_JSON), DeserializationOption::Filter(filter));
   }
-  if (err) { Serial.printf("[FOOD] Erreur JSON: %s\n", err.c_str()); return false; }
+  if (err) {
+    Serial.printf("[FOOD] Erreur JSON catalogue (filtre) : %s, memoire libre : %u octets\n", err.c_str(), ESP.getFreeHeap());
+    return false;
+  }
   return true;
 }
 
-bool getSelectedFood(JsonDocument& doc, JsonObject& group, const char*& foodName) {
+bool getSelectedFood(JsonDocument& doc, JsonObject& group, JsonObject& food, const char*& foodName) {
   if (!loadFoodCatalog(doc)) return false;
   JsonArray groups = doc["cold_smoker"].as<JsonArray>();
   if (selectedFoodGroup >= groups.size()) return false;
   group = groups[selectedFoodGroup].as<JsonObject>();
   JsonArray foods = group["foods"].as<JsonArray>();
   if (selectedFoodIndex >= foods.size()) return false;
-  foodName = foods[selectedFoodIndex].as<const char*>();
+  food = foods[selectedFoodIndex].as<JsonObject>();
+  foodName = food["name"].as<const char*>();
   return foodName != nullptr;
+}
+
+bool getFoodDurationRange(JsonObject food, uint32_t& minMinutes, uint32_t& maxMinutes) {
+  bool durationInMinutes = food["duration_minutes"].is<JsonObject>();
+  JsonObject duration = durationInMinutes
+      ? food["duration_minutes"].as<JsonObject>()
+      : food["duration_hours"].as<JsonObject>();
+  if (duration.isNull()) return false;
+  minMinutes = duration["min"] | 0;
+  maxMinutes = duration["max"] | 0;
+  if (!durationInMinutes) { minMinutes *= 60UL; maxMinutes *= 60UL; }
+  return maxMinutes > 0 && minMinutes <= maxMinutes && maxMinutes <= 65535UL;
 }
 
 void updateSelectedFoodLabel() {
   JsonDocument doc;
-  JsonObject group;
+  JsonObject group, food;
   const char* foodName = nullptr;
   selectedFoodLabel[0] = '\0';
-  if (!getSelectedFood(doc, group, foodName)) return;
+  if (!getSelectedFood(doc, group, food, foodName)) return;
   const char* icon = group["icon"] | "";
   snprintf(selectedFoodLabel, sizeof(selectedFoodLabel), "%s %s", icon, foodName);
 }
@@ -1057,17 +1194,11 @@ void saveSmokingState() {
 
 void startSmokingTimer() {
   JsonDocument doc;
-  JsonObject group;
+  JsonObject group, food;
   const char* foodName = nullptr;
-  if (!getSelectedFood(doc, group, foodName)) return;
-  bool durationInMinutes = group["duration_minutes"].is<JsonObject>();
-  JsonObject duration = durationInMinutes
-      ? group["duration_minutes"].as<JsonObject>()
-      : group["duration_hours"].as<JsonObject>();
-  uint32_t minDuration = duration["min"] | 0;
-  uint32_t maxDuration = duration["max"] | 0;
-  if (maxDuration == 0) return;
-  if (!durationInMinutes) { minDuration *= 60UL; maxDuration *= 60UL; }
+  if (!getSelectedFood(doc, group, food, foodName)) return;
+  uint32_t minDuration = 0, maxDuration = 0;
+  if (!getFoodDurationRange(food, minDuration, maxDuration)) return;
   uint32_t chosenDuration = selectedSmokingDurationMinutes;
   if (chosenDuration < minDuration || chosenDuration > maxDuration) chosenDuration = maxDuration;
   selectedSmokingDurationMinutes = (uint16_t)chosenDuration;
@@ -1295,9 +1426,10 @@ function smokePosition(value,threshold,margin){if(threshold<=0)return 0;let lowe
 async function saveSmokeMargin(){let v=parseInt(el('smokeMarginInput').value,10);if(!Number.isFinite(v)||v<1||v>50){alert('La marge doit être comprise entre 1 et 50 %.');return}await post('/smoke/margin','margin='+v)}
 async function post(url,body=''){try{await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});await refresh()}catch(e){alert('Communication impossible avec le fumoir.')}}
 async function loadFoods(){try{let response=await fetch('/foods');catalog=await response.json();show('foodCatalogStatus',response.headers.get('X-Food-Catalog-Updated')==='1');renderGroups()}catch(e){show('foodCatalogStatus',false);txt('groups','Catalogue indisponible')}}
-function renderGroups(){let root=el('groups');root.innerHTML='';catalog.cold_smoker.forEach((g,i)=>{let d=g.duration_minutes||g.duration_hours;let min=d.min*(g.duration_minutes?1:60),max=d.max*(g.duration_minutes?1:60);let b=document.createElement('button');b.className='foodcard'+(i===groupSelected?' selected':'');b.innerHTML='<div style="display:flex;align-items:center;gap:10px"><div class="foodicon">'+g.icon+'</div><div class="foodname">'+g.name+'</div></div><small class="food-duration">'+formatDuration(min)+' à '+formatDuration(max)+'</small>';b.onclick=()=>selectGroup(i);root.appendChild(b)})}
+function renderGroups(){let root=el('groups');root.innerHTML='';catalog.cold_smoker.forEach((g,i)=>{let b=document.createElement('button');b.className='foodcard'+(i===groupSelected?' selected':'');b.innerHTML='<div style="display:flex;align-items:center;gap:10px"><div class="foodicon">'+g.icon+'</div><div class="foodname">'+g.name+'</div></div><small class="food-duration">'+g.foods.length+' aliment(s)</small>';b.onclick=()=>selectGroup(i);root.appendChild(b)})}
 function formatDuration(minutes){let h=Math.floor(minutes/60),m=minutes%60;if(h&&m)return h+' h '+m+' min';if(h)return h+' h';return m+' min'}
-function selectGroup(i){groupSelected=i;foodSelected=-1;let g=catalog.cold_smoker[i],d=g.duration_minutes||g.duration_hours,min=d.min*(g.duration_minutes?1:60),max=d.max*(g.duration_minutes?1:60);txt('groupTitle',g.icon+' '+g.name);txt('groupDescription',g.description);let slider=el('durationSlider');slider.min=min;slider.max=max;slider.step=1;slider.value=max;txt('durationText','Réglage possible : '+formatDuration(min)+' à '+formatDuration(max)+', à la minute près.');updateDurationLabel();show('durationControl',true);let root=el('foods');root.innerHTML='';g.foods.forEach((f,j)=>{let b=document.createElement('button');b.className='foodcard';b.textContent=f;b.onclick=()=>{foodSelected=j;[...root.children].forEach((x,k)=>x.classList.toggle('selected',k===j));el('foodContinue').disabled=false};root.appendChild(b)});show('foodDetail',true);renderGroups();el('foodContinue').disabled=true}
+function getFoodDuration(food){let d=food.duration_minutes||food.duration_hours;if(!d)return null;let factor=food.duration_minutes?1:60;return {min:Number(d.min)*factor,max:Number(d.max)*factor}}
+function selectGroup(i){groupSelected=i;foodSelected=-1;let g=catalog.cold_smoker[i];txt('groupTitle',g.icon+' '+g.name);txt('groupDescription',g.description);let slider=el('durationSlider');let root=el('foods');root.innerHTML='';show('durationControl',false);g.foods.forEach((f,j)=>{let range=getFoodDuration(f);let b=document.createElement('button');b.className='foodcard';b.innerHTML='<div class="foodname">'+f.name+'</div>'+(range?'<small class="food-duration">'+formatDuration(range.min)+' à '+formatDuration(range.max)+'</small>':'<small class="food-duration">Durée non définie</small>');b.disabled=!range||!Number.isInteger(range.min)||!Number.isInteger(range.max)||range.min<1||range.max<range.min||range.max>65535;b.onclick=()=>{foodSelected=j;[...root.children].forEach((x,k)=>x.classList.toggle('selected',k===j));slider.min=range.min;slider.max=range.max;slider.step=1;slider.value=range.max;txt('durationText','Réglage possible : '+formatDuration(range.min)+' à '+formatDuration(range.max)+', à la minute près.');updateDurationLabel();show('durationControl',true);el('foodContinue').disabled=false};root.appendChild(b)});show('foodDetail',true);renderGroups();el('foodContinue').disabled=true}
 function updateDurationLabel(){txt('durationValue',formatDuration(Number(el('durationSlider').value)))}
 async function chooseFood(){if(groupSelected<0||foodSelected<0)return;await post('/food/select','group='+groupSelected+'&food='+foodSelected+'&duration='+el('durationSlider').value)}
 function showStep(d){let pre=d.stateCode===5||d.stateCode===0;let run=d.stateCode===0&&d.preheatStatus===1;show('preheatOffer',d.stateCode===5);show('preheatRun',run);if(d.stateCode===5){let paused=d.preheatElapsed>0;txt('preheatOfferText',paused?'Conditionnement interrompu après '+fmt(d.preheatElapsed)+'. Vous pouvez reprendre là où vous en étiez ou recommencer les 24 h depuis zéro.':'Conditionnement initial de 24 h du capteur MQ-2. Il peut être interrompu puis repris ultérieurement.');txt('preheatStartButton',paused?'Reprendre le conditionnement':'Lancer le conditionnement');show('preheatRestartButton',paused)}let step=d.stateCode===6?1:(d.stateCode===1||d.stateCode===2||d.stateCode===3||d.stateCode===7?2:3);show('stepPanel',!pre&&step!==3);show('foodStep',d.stateCode===6);show('calStep',d.stateCode===1||d.stateCode===2||d.stateCode===3||d.stateCode===7);show('dashboard',d.stateCode===4);if(!pre){txt('stepLabel','Étape '+step+' sur 2');for(let i=1;i<=2;i++)el('dot'+i).classList.toggle('active',i<=step)}if(d.stateCode===1||d.stateCode===7){show('calButton',true);show('calCancel',false);show('calProgressBox',false)}else if(d.stateCode===2||d.stateCode===3){show('calButton',false);show('calCancel',true);show('calProgressBox',true)}else{show('calButton',false);show('calCancel',false)}}
@@ -1550,14 +1682,11 @@ void handleFoodSelect() {
   if (g<0 || g>=groups.size()) { server.send(400,"text/plain","Groupe invalide"); return; }
   JsonArray foods=groups[g]["foods"].as<JsonArray>();
   if (f<0 || f>=foods.size()) { server.send(400,"text/plain","Aliment invalide"); return; }
-  bool durationInMinutes = groups[g]["duration_minutes"].is<JsonObject>();
-  JsonObject duration = durationInMinutes
-      ? groups[g]["duration_minutes"].as<JsonObject>()
-      : groups[g]["duration_hours"].as<JsonObject>();
-  int minDuration=duration["min"] | 1, maxDuration=duration["max"] | 1;
-  if (!durationInMinutes) { minDuration *= 60; maxDuration *= 60; }
-  int chosenDuration=server.hasArg("duration") ? server.arg("duration").toInt() : maxDuration;
-  if (chosenDuration<minDuration || chosenDuration>maxDuration || chosenDuration>65535) { server.send(400,"text/plain","Durée invalide pour cette catégorie"); return; }
+  JsonObject selectedFood=foods[f].as<JsonObject>();
+  uint32_t minDuration=0, maxDuration=0;
+  if (!getFoodDurationRange(selectedFood,minDuration,maxDuration)) { server.send(400,"text/plain","Durée non définie pour cet aliment"); return; }
+  uint32_t chosenDuration=server.hasArg("duration") ? (uint32_t)server.arg("duration").toInt() : maxDuration;
+  if (chosenDuration<minDuration || chosenDuration>maxDuration || chosenDuration>65535UL) { server.send(400,"text/plain","Durée invalide pour cet aliment"); return; }
   selectedFoodGroup=g; selectedFoodIndex=f; selectedSmokingDurationMinutes=(uint16_t)chosenDuration;
   updateSelectedFoodLabel(); smokingActive=false; smokingPaused=true; smokingRemainingMs=0; smokingTotalMs=0;
   systemState=WAIT_CALIBRATION; saveEEPROM(); server.send(200,"text/plain","OK");
@@ -1568,12 +1697,14 @@ void handleFoodBack() {
 }
 void handleCalibrationCancel() { abortCalibration("Annulee par utilisateur"); server.send(200,"text/plain","OK"); }
 void handleFoods() {
-  JsonDocument doc;
-  if (!loadFoodCatalog(doc)) { server.send(500, "application/json", "{}"); return; }
-  String out;
-  serializeJson(doc, out);
   server.sendHeader("X-Food-Catalog-Updated", externalFoodCatalogUpdated ? "1" : "0");
-  server.send(200, "application/json", out);
+  // Le JSON complet est deja valide : le transmettre directement evite de
+  // le reparser puis de le recopier en RAM sur l'ESP8266.
+  if (externalFoodJson.length() > 0) {
+    server.send(200, "application/json", externalFoodJson);
+  } else {
+    server.send_P(200, "application/json", FOOD_JSON);
+  }
 }
 
 // ============================================================
