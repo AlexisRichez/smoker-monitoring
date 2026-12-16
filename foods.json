@@ -94,3 +94,135 @@
           "duration_hours": {
             "min": 12,
             "max": 48
+          }
+        },
+        {
+          "name": "Lard",
+          "duration_hours": {
+            "min": 12,
+            "max": 48
+          }
+        },
+        {
+          "name": "Saucisson",
+          "duration_hours": {
+            "min": 12,
+            "max": 48
+          }
+        }
+      ]
+    },
+    {
+      "name": "Fromages",
+      "icon": "🧀",
+      "description": "Pâtes fermes qui absorbent la fumée en surface.",
+      "foods": [
+        {
+          "name": "Cheddar",
+          "duration_hours": {
+            "min": 1,
+            "max": 4
+          }
+        },
+        {
+          "name": "Gouda",
+          "duration_hours": {
+            "min": 1,
+            "max": 4
+          }
+        },
+        {
+          "name": "Emmental",
+          "duration_hours": {
+            "min": 1,
+            "max": 4
+          }
+        },
+        {
+          "name": "Mozzarella",
+          "duration_hours": {
+            "min": 1,
+            "max": 4
+          }
+        }
+      ]
+    },
+    {
+      "name": "Produits laitiers gras",
+      "icon": "🧈",
+      "description": "Fragiles, à fumer très brièvement et très au froid.",
+      "foods": [
+        {
+          "name": "Beurre",
+          "duration_hours": {
+            "min": 1,
+            "max": 2
+          }
+        },
+        {
+          "name": "Crème épaisse",
+          "duration_hours": {
+            "min": 1,
+            "max": 2
+          }
+        }
+      ]
+    },
+    {
+      "name": "Autres",
+      "icon": "🥚",
+      "description": "Petits produits qui prennent vite le goût de fumé.",
+      "foods": [
+        {
+          "name": "Œufs durs",
+          "duration_hours": {
+            "min": 1,
+            "max": 4
+          }
+        },
+        {
+          "name": "Tomates",
+          "duration_hours": {
+            "min": 1,
+            "max": 4
+          }
+        },
+        {
+          "name": "Ail",
+          "duration_hours": {
+            "min": 1,
+            "max": 4
+          }
+        },
+        {
+          "name": "Noix",
+          "duration_hours": {
+            "min": 1,
+            "max": 4
+          }
+        },
+        {
+          "name": "Sel",
+          "duration_hours": {
+            "min": 1,
+            "max": 4
+          }
+        }
+      ]
+    },
+    {
+      "name": "Extra",
+      "icon": "✨",
+      "description": "Aliments spéciaux avec une durée de fumage personnalisée en minutes.",
+      "foods": [
+        {
+          "name": "Gloubiboulga",
+          "duration_minutes": {
+            "min": 1,
+            "max": 5
+          }
+        }
+      ]
+    }
+  ]
+}
