@@ -83,8 +83,6 @@ const unsigned long DHT_INTERVAL_MS = 2000UL;
 
 const unsigned long SERIAL_INTERVAL_MS = 1000UL;
 const unsigned long LED_BLINK_INTERVAL_MS = 500UL;
-const unsigned long SMOKE_HYSTERESIS_DELAY_MS = 5000UL;
-const unsigned long SMOKE_RESUME_MARGIN_PERCENT = 5UL;
 const unsigned long SMOKING_SAVE_INTERVAL_MS = 300000UL;
 const uint32_t SMOKING_MAGIC = 0x534D4B31;
 
@@ -114,6 +112,7 @@ struct PersistentData {
   uint8_t smokingActive;
   uint8_t reservedNew[3];
   float dsOffset; // correction de la sonde DS18B20 en degres C
+  uint32_t smokingElapsedMs; // temps ecoule, pauses comprises
 };
 static_assert(sizeof(PersistentData) <= WIFI_CONFIG_OFFSET, "PersistentData overlaps WiFiConfig EEPROM area");
 
@@ -212,10 +211,12 @@ uint32_t smokingTotalMs = 0;
 uint32_t smokingRemainingMs = 0;
 unsigned long lastSmokingTick = 0;
 unsigned long lastSmokingSave = 0;
-unsigned long smokeGoodSince = 0;
 bool smokingActive = false;
 bool smokingPaused = true;
-bool smokeResumeCandidate = false;
+uint32_t smokingElapsedMs = 0;
+const unsigned long SMOKE_HYSTERESIS_DELAY_MS = 2000UL;
+bool smokingFirstCheck = true; // au demarrage, pas de temporisation
+unsigned long zoneChangeSince = 0; // 0 = aucun changement en attente
 
 // Temporisations
 unsigned long lastMQ2Read = 0;
@@ -301,6 +302,7 @@ uint64_t getPreheatRemaining() {
 // ============================================================
 
 void saveEEPROM() {
+  persistentData.smokingElapsedMs = smokingElapsedMs;
   persistentData.dsOffset = dsOffset;
 
   persistentData.magic = EEPROM_MAGIC;
@@ -384,6 +386,10 @@ void loadEEPROM() {
     smokingTotalMs = 0;
     smokingActive = false;
   }
+  // Ancienne sauvegarde sans ce champ : on repart du temps de fumage effectue.
+  uint32_t smoked = smokingTotalMs >= smokingRemainingMs ? smokingTotalMs - smokingRemainingMs : 0;
+  smokingElapsedMs = persistentData.smokingElapsedMs;
+  if (smokingElapsedMs == 0xFFFFFFFFUL || smokingElapsedMs < smoked) smokingElapsedMs = smoked;
   // Le temps passé hors tension ne s'écoule pas : le fumage redémarre en pause.
   smokingPaused = true;
   lastSmokingTick = millis();
@@ -1180,6 +1186,7 @@ void updateSelectedFoodLabel() {
 }
 
 void saveSmokingState() {
+  persistentData.smokingElapsedMs = smokingElapsedMs;
   persistentData.magic = EEPROM_MAGIC;
   persistentData.preheatElapsed = preheatElapsed;
   persistentData.smokeThreshold = smokeThreshold;
@@ -1210,49 +1217,60 @@ void startSmokingTimer() {
   if (chosenDuration < minDuration || chosenDuration > maxDuration) chosenDuration = maxDuration;
   selectedSmokingDurationMinutes = (uint16_t)chosenDuration;
   smokingTotalMs = chosenDuration * 60000UL;
-  if (smokingRemainingMs == 0 || !smokingActive) smokingRemainingMs = smokingTotalMs;
+  if (smokingRemainingMs == 0 || !smokingActive) {
+    smokingRemainingMs = smokingTotalMs;
+    smokingElapsedMs = 0;
+  }
   smokingActive = true;
   smokingPaused = true;
-  smokeResumeCandidate = false;
-  smokeGoodSince = 0;
+  smokingFirstCheck = true;
+  zoneChangeSince = 0;
   lastSmokingTick = millis();
   lastSmokingSave = millis();
   saveSmokingState();
 }
 
+// Zone rouge : meme regle que la jauge de la page web.
+bool isSmokeInRedZone() {
+  if (mq2SensorFault || smokeThreshold <= 0) return true;
+  return mq2Raw < smokeThreshold * (1.0 - smokeProximityPercent / 100.0);
+}
+
 void updateSmokingTimer() {
   unsigned long now = millis();
   if (!smokingActive || smokingRemainingMs == 0 || systemState != MONITORING) return;
-  bool smokeGood = !mq2SensorFault && smokeThreshold > 0 && mq2Raw >= (int)(smokeThreshold * (1.0 + SMOKE_RESUME_MARGIN_PERCENT / 100.0));
-  if (!smokeGood) {
-    if (!smokingPaused) {
-      smokingPaused = true;
-      smokeGoodSince = 0;
-      saveSmokingState();
-    }
-  } else if (smokingPaused) {
-    if (smokeGoodSince == 0) smokeGoodSince = now;
-    if (now - smokeGoodSince >= SMOKE_HYSTERESIS_DELAY_MS) {
-      smokingPaused = false;
-      lastSmokingTick = now;
-      saveSmokingState();
+
+  // Le temps ecoule avance toujours, meme en pause.
+  smokingElapsedMs += now - lastSmokingTick;
+
+  // Pause en zone rouge, reprise hors zone rouge, apres 2 s stables.
+  bool mustPause = isSmokeInRedZone();
+  if (mustPause == smokingPaused) {
+    zoneChangeSince = 0;
+  } else {
+    if (zoneChangeSince == 0) zoneChangeSince = now;
+    if (smokingFirstCheck || now - zoneChangeSince >= SMOKE_HYSTERESIS_DELAY_MS) {
+      smokingPaused = mustPause;
+      zoneChangeSince = 0;
+      if (!mustPause) lastSmokingTick = now;
     }
   }
+  smokingFirstCheck = false;
+
   if (!smokingPaused) {
     uint32_t elapsed = now - lastSmokingTick;
-    lastSmokingTick = now;
     smokingRemainingMs = elapsed >= smokingRemainingMs ? 0 : smokingRemainingMs - elapsed;
     if (smokingRemainingMs == 0) {
       smokingActive = false;
       smokingPaused = true;
       saveSmokingState();
       Serial.println("[FUMAGE] Minuteur termine");
-    } else if (now - lastSmokingSave >= SMOKING_SAVE_INTERVAL_MS) {
-      saveSmokingState();
     }
-  } else {
-    lastSmokingTick = now;
   }
+  lastSmokingTick = now;
+
+  // Sauvegarde periodique uniquement : pas d'ecriture flash a chaque pause.
+  if (smokingActive && now - lastSmokingSave >= SMOKING_SAVE_INTERVAL_MS) saveSmokingState();
 }
 
 // ============================================================
@@ -1409,17 +1427,17 @@ void printSerialStatus() {
 const char MAIN_PAGE[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fumage à froid</title>
 <style>
-:root{--ink:#202936;--muted:#718096;--bg:#f3f5f8;--green:#15965a;--orange:#d58b19;--red:#d94343;--blue:#2876c7}*{box-sizing:border-box}body{margin:0;padding:14px;background:var(--bg);color:var(--ink);font-family:Arial,sans-serif}.container{max-width:680px;margin:auto}.header{display:flex;justify-content:space-between;align-items:center;margin:8px 0 16px}.logo{font-size:23px;font-weight:800}.logo span{color:#e87932}.card{background:white;border-radius:16px;padding:18px;margin-bottom:13px;box-shadow:0 2px 8px #00000008}.muted{color:var(--muted);font-size:14px;line-height:1.5}.title{font-size:21px;font-weight:800;margin:0 0 8px}.step{text-align:center;color:var(--muted);font-weight:bold;font-size:13px;margin:6px 0 12px}.dots{display:flex;gap:8px;justify-content:center;margin:10px 0 18px}.dot{width:9px;height:9px;border-radius:50%;background:#d9e0e8}.dot.active{background:var(--blue)}.btn{display:block;width:100%;min-height:50px;border:0;border-radius:12px;padding:14px 16px;margin-top:10px;font-size:16px;font-weight:700;cursor:pointer;background:#253447;color:white}.btn:active{transform:scale(.99)}.btn.secondary{background:#e8edf3;color:#263648}.btn.danger{background:#b83232;color:white}.btn:disabled{opacity:.45}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.foodcard{border:2px solid #e3e9ef;border-radius:14px;padding:16px;text-align:left;background:#fff;cursor:pointer;min-height:116px;font-size:17px;color:#000}.foodcard.selected{border-color:var(--blue);background:#eff6ff}.foodicon{font-size:36px;flex:0 0 auto}.foodname{font-weight:800;font-size:17px;color:#000;margin:0}.food-duration{display:block;font-size:15px;font-weight:400;color:#000;margin-top:8px}.foodcard{color:#000}.tag{display:inline-block;padding:5px 9px;border-radius:20px;font-size:12px;font-weight:bold;background:#fff3d9;color:var(--orange)}.tag.green{background:#e5f6ed;color:var(--green)}.tag.red{background:#fdeaea;color:var(--red)}.tag.blue{background:#e8f2ff;color:var(--blue)}.hidden{display:none!important}.row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid #e6eaf0;font-size:14px}.value{font-size:30px;font-weight:800}.progress{height:11px;background:#e9edf1;border-radius:20px;overflow:hidden;margin:12px 0}.bar{height:100%;background:var(--green);width:0}.bar.orange{background:var(--orange)}.bar.red{background:var(--red)}.bar.blue{background:var(--blue)}.status{border-left:0}.status.wait{border-left:0}.status.alert{border-left:0}.status.blue{border-left:0}.temp-pill{display:inline-block;padding:7px 13px;border-radius:999px;font-size:27px;font-weight:800;background:#e5f6ed;color:var(--green)}.temp-pill.orange{background:#fff3d9;color:var(--orange)}.temp-pill.red{background:#fdeaea;color:var(--red)}.explain{margin-top:9px;font-size:13px;line-height:1.4;color:var(--muted)}.status-heading{font-size:21px;font-weight:800;margin:0 0 8px}.status-pill{display:flex;width:100%;align-items:center;justify-content:flex-start;text-align:left;gap:10px;font-size:21px;padding:12px 14px;border-radius:8px}.status-pill .status-icon{font-size:25px;line-height:1}.status-pill{color:#000!important}.gear-button{border:0;background:transparent;color:var(--ink);font-size:25px;line-height:1;padding:7px;cursor:pointer;border-radius:9px}.gear-button:active{background:#e8edf3}.smoke-pill{font-size:14px;padding:7px 12px}.smoke-scale{position:relative;margin:3px 0 7px;padding-top:13px}.smoke-scale-track{height:6px;border-radius:8px;background:linear-gradient(to right,var(--red) 0%,var(--red) 33.333%,var(--orange) 33.333%,var(--orange) 66.666%,var(--green) 66.666%,var(--green) 100%)}.smoke-scale-marker{position:absolute;top:3px;left:0%;width:3px;height:18px;background:var(--ink);border:1px solid white;border-radius:3px;transform:translateX(-50%);box-shadow:0 0 2px #0008}.smoke-scale-labels{display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;font-size:10px;color:var(--muted);margin-top:5px}.smoke-scale-labels span{text-align:center;line-height:1.25}.wifi-tag{display:inline-flex;align-items:center;gap:5px}a{color:#2467a6}.btn.secondary[href="/wifi"]{text-align:center}.technical-input{width:78px;padding:7px;border:1px solid #dce2e9;border-radius:8px;font-size:14px;text-align:center}.technical-setting{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid #e6eaf0;font-size:14px}.sensor-heading{margin-bottom:5px;font-size:21px;font-weight:800;line-height:1.2}.sensor-heading .sensor-icon{font-size:25px;vertical-align:-2px;margin-right:4px}details>summary{list-style:none}details>summary::-webkit-details-marker{display:none}.footer{text-align:center;color:var(--muted);font-size:11px;padding:10px}@media(max-width:390px){body{padding:9px}.card{padding:14px}.grid{gap:8px}.foodcard{padding:12px}}
+:root{--ink:#202936;--muted:#718096;--bg:#f3f5f8;--green:#15965a;--orange:#d58b19;--red:#d94343;--blue:#2876c7}*{box-sizing:border-box}body{margin:0;padding:14px;background:var(--bg);color:var(--ink);font-family:Arial,sans-serif}.container{max-width:680px;margin:auto}.header{display:flex;justify-content:space-between;align-items:center;margin:8px 0 16px}.logo{font-size:23px;font-weight:800}.logo span{color:#e87932}.card{background:white;border-radius:16px;padding:18px;margin-bottom:13px;box-shadow:0 2px 8px #00000008}.muted{color:var(--muted);font-size:14px;line-height:1.5}.title{font-size:21px;font-weight:800;margin:0 0 8px}.step{text-align:center;color:var(--muted);font-weight:bold;font-size:13px;margin:6px 0 12px}.dots{display:flex;gap:8px;justify-content:center;margin:10px 0 18px}.dot{width:9px;height:9px;border-radius:50%;background:#d9e0e8}.dot.active{background:var(--blue)}.btn{display:block;width:100%;min-height:50px;border:0;border-radius:12px;padding:14px 16px;margin-top:10px;font-size:16px;font-weight:700;cursor:pointer;background:#253447;color:white}.btn:active{transform:scale(.99)}.btn.secondary{background:#e8edf3;color:#263648}.btn.danger{background:#b83232;color:white}.btn:disabled{opacity:.45}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.foodcard{border:2px solid #e3e9ef;border-radius:14px;padding:16px;text-align:left;background:#fff;cursor:pointer;min-height:116px;font-size:17px;color:#000}.foodcard.selected{border-color:var(--blue);background:#eff6ff}.foodicon{font-size:36px;flex:0 0 auto}.foodname{font-weight:800;font-size:17px;color:#000;margin:0}.food-duration{display:block;font-size:15px;font-weight:400;color:#000;margin-top:8px}.foodcard{color:#000}.tag{display:inline-block;padding:5px 9px;border-radius:20px;font-size:12px;font-weight:bold;background:#fff3d9;color:var(--orange)}.tag.green{background:#e5f6ed;color:var(--green)}.tag.red{background:#fdeaea;color:var(--red)}.tag.blue{background:#e8f2ff;color:var(--blue)}.hidden{display:none!important}.row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid #e6eaf0;font-size:14px}.value{font-size:30px;font-weight:800}.progress{height:11px;background:#e9edf1;border-radius:20px;overflow:hidden;margin:12px 0}.bar{height:100%;background:var(--green);width:0}.bar.orange{background:var(--orange)}.bar.red{background:var(--red)}.bar.blue{background:var(--blue)}.status{border-left:0}.status.wait{border-left:0}.status.alert{border-left:0}.status.blue{border-left:0}.temp-pill{display:inline-block;padding:7px 13px;border-radius:999px;font-size:27px;font-weight:800;background:#e5f6ed;color:var(--green)}.temp-pill.orange{background:#fff3d9;color:var(--orange)}.temp-pill.red{background:#fdeaea;color:var(--red)}.explain{margin-top:9px;font-size:13px;line-height:1.4;color:var(--muted)}.status-heading{font-size:21px;font-weight:800;margin:0 0 8px}.status-pill{display:flex;width:100%;align-items:center;justify-content:flex-start;text-align:left;gap:10px;font-size:21px;padding:12px 14px;border-radius:8px}.status-pill .status-icon{font-size:25px;line-height:1}.status-pill{color:#000!important}.gear-button{border:0;background:transparent;color:var(--ink);font-size:25px;line-height:1;padding:7px;cursor:pointer;border-radius:9px}.gear-button:active{background:#e8edf3}.smoke-pill{font-size:clamp(13px,4vw,19px);padding:7px 12px}.smoke-scale{position:relative;margin:3px 0 7px;padding-top:13px}.smoke-scale-track{height:6px;border-radius:8px;background:linear-gradient(to right,var(--red) 0%,var(--red) 33.333%,var(--orange) 33.333%,var(--orange) 66.666%,var(--green) 66.666%,var(--green) 100%)}.smoke-scale-marker{position:absolute;top:3px;left:0%;width:3px;height:18px;background:var(--ink);border:1px solid white;border-radius:3px;transform:translateX(-50%);box-shadow:0 0 2px #0008}.smoke-scale-labels{display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;font-size:10px;color:var(--muted);margin-top:5px}.smoke-scale-labels span{text-align:center;line-height:1.25}.wifi-tag{display:inline-flex;align-items:center;gap:5px}a{color:#2467a6}.btn.secondary[href="/wifi"]{text-align:center}.technical-input{width:78px;padding:7px;border:1px solid #dce2e9;border-radius:8px;font-size:14px;text-align:center}.technical-setting{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid #e6eaf0;font-size:14px}.sensor-heading{margin-bottom:5px;font-size:21px;font-weight:800;line-height:1.2}.sensor-heading .sensor-icon{font-size:25px;vertical-align:-2px;margin-right:4px}details>summary{list-style:none}details>summary::-webkit-details-marker{display:none}.footer{text-align:center;color:var(--muted);font-size:11px;padding:10px}@media(max-width:390px){body{padding:9px}.card{padding:14px}.grid{gap:8px}.foodcard{padding:12px}}
 .status-icon svg{display:block}.tag.status-pill{background:#e8710a;color:#fff!important}.tag.status-pill.green{background:#15965a}.tag.status-pill.blue{background:#2876c7}
-</style></head><body><div class="container"><div class="header"><div class="logo"><span>🔥</span> FUMAGE A FROID</div><button id="technicalToggle" class="gear-button" type="button" aria-label="Afficher ou masquer les détails techniques" aria-expanded="false" onclick="toggleTechnicalDetails()">⚙️</button></div>
+.sensor-heading{white-space:nowrap;font-size:clamp(13px,4vw,19px)}.sensor-heading .sensor-icon{font-size:1.1em}</style></head><body><div class="container"><div class="header"><div class="logo"><span>🔥</span> FUMAGE A FROID</div><button id="technicalToggle" class="gear-button" type="button" aria-label="Afficher ou masquer les détails techniques" aria-expanded="false" onclick="toggleTechnicalDetails()">⚙️</button></div>
 <div id="preheatOffer" class="card hidden"><div class="title">Conditionnement du capteur MQ-2</div><p class="muted" id="preheatOfferText">Conditionnement initial de 24 h. Il peut être interrompu puis repris ultérieurement.</p><button class="btn" id="preheatStartButton" onclick="post('/preheat/start')">Lancer le conditionnement</button><button class="btn secondary" id="preheatRestartButton" class="btn secondary hidden" onclick="if(confirm('Recommencer les 24 h depuis zéro ? Le temps déjà effectué sera effacé.'))post('/preheat/restart')">Recommencer depuis zéro</button><button class="btn secondary" onclick="if(confirm('Passer le conditionnement initial ?'))post('/preheat/skip')">Passer cette étape</button></div>
 <div id="preheatRun" class="card hidden"><div class="title">Conditionnement initial</div><p class="muted">Le capteur MQ-2 effectue son conditionnement. Vous pouvez consulter cette page pendant l'opération.</p><div class="row"><b id="preheatPct">0 %</b><span id="preheatLeft">--</span></div><div class="progress"><div id="preheatBar" class="bar orange"></div></div><div class="row"><span>Valeur MQ-2</span><b id="preheatMq">---</b></div><button class="btn danger" onclick="if(confirm('Mettre le conditionnement en pause ? Le temps déjà effectué sera conservé.'))post('/preheat/abort')">Interrompre / mettre en pause</button></div>
 <div id="stepPanel" class="hidden"><div class="step" id="stepLabel">Étape 1 sur 2</div><div class="dots"><i class="dot" id="dot1"></i><i class="dot" id="dot2"></i></div></div>
 <div id="foodStep" class="hidden"><div class="card"><div class="title">Que souhaitez-vous fumer ?</div><p class="muted">Choisissez une catégorie, puis un aliment.</p><p id="foodCatalogStatus" class="hidden" style="margin:10px 0 12px"><span class="tag green">Liste des aliments mis à jour depuis Internet</span></p><div id="groups" class="grid"></div><div id="foodDetail" class="hidden"><hr style="border:0;border-top:1px solid #e6eaf0;margin:16px 0"><h3 id="groupTitle"></h3><p class="muted" id="groupDescription"></p><div id="foods" class="grid"></div><div id="durationControl" class="hidden" style="margin-top:16px"><div class="row"><b>Durée de fumage souhaitée</b><strong id="durationValue">-- h</strong></div><input id="durationSlider" type="range" min="1" max="48" step="1" value="1" style="width:100%;accent-color:var(--blue)" oninput="updateDurationLabel()"><p class="muted" id="durationText"></p></div><button id="foodContinue" class="btn" disabled onclick="chooseFood()">Continuer</button></div></div></div>
 <div id="calStep" class="hidden"><div class="card status wait"><div class="title">Attendez une fumée satisfaisante</div><p class="muted">Vérifiez que la fumée est présente et stable, puis lancez la calibration. La calibration dure 5 minutes.</p><div class="row"><span>Niveau de fumée</span><b id="calMq">---</b></div><div class="row"><span>Seuil actuel</span><b id="calThreshold">Non défini</b></div><div id="calProgressBox" class="hidden"><div class="row"><b id="calProgress">Calibration</b><span id="calPercent">0 %</span></div><div class="progress"><div id="calBar" class="bar blue"></div></div></div><button id="calButton" class="btn" onclick="post('/calibrate')">Lancer la calibration</button><button id="calCancel" class="btn danger hidden" onclick="if(confirm('Annuler la calibration ?'))post('/calibrate/cancel')">Annuler la calibration</button><button class="btn secondary" onclick="if(confirm('Revenir au choix de l’aliment ? Le minuteur sera réinitialisé.'))post('/food/back')">Retour</button></div></div>
 <div id="dashboard" class="hidden"><div class="grid"><div class="card"><div class="sensor-heading"><span class="sensor-icon">🌡</span>Température</div><div class="value"><span id="temperature" class="temp-pill">--.- °C</span></div><div id="temperatureExplanation" class="explain">En attente d'une mesure.</div><div><span id="temperatureStatus" class="tag red hidden">Dernière valeur connue</span></div></div><div class="card"><div class="sensor-heading"><span class="sensor-icon">☁</span>Niveau de fumée</div><div><span id="smokeText" class="tag smoke-pill">En attente</span></div></div></div>
-<div class="card"><div class="title"><span id="timerStatus" class="tag status-pill"><span class="status-icon" aria-hidden="true"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.7 18C4.1 18 2 16 2 13.5S4.1 9 6.7 9c.4-1.8 1.8-3.2 3.7-3.8 1.9-.5 3.9-.2 5.4 1s2.2 3 1.9 4.8h1a3.5 3.5 0 0 1 0 7z"/></svg></span><span id="timerStatusText">Surveillance active</span></span></div><div class="row"><span>Aliment</span><b id="foodName">---</b></div><div class="row"><span>Durée totale</span><b id="smokeTotal">---</b></div><div class="row"><span>Temps restant</span><b id="smokeRemaining">---</b></div><div class="progress"><div id="smokeTimerBar" class="bar"></div></div></div>
-<div class="card"><div class="title">Surveillance de la fumée</div><div class="row"><span>Niveau de fumée</span><b id="mq2">---</b></div><div class="row"><span>Seuil minimum</span><b id="threshold">---</b></div><div class="progress"><div id="smokeBar" class="bar"></div></div><div class="smoke-scale"><div class="smoke-scale-track"></div><div id="smokeScaleMarker" class="smoke-scale-marker" aria-label="Position du niveau de fumée"></div><div class="smoke-scale-labels"><span id="smokeLowLabel">Insuffisant<br>(&lt; seuil − 15 %)</span><span id="smokeNearLabel">Proche<br>(seuil − 15 % à seuil)</span><span id="smokeGoodLabel">Suffisant<br>(≥ seuil)</span></div></div><div class="muted"><span id="variation">--</span> % par rapport au seuil.</div></div>
+<div class="card"><div class="title"><span id="timerStatus" class="tag status-pill"><span class="status-icon" aria-hidden="true"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.7 18C4.1 18 2 16 2 13.5S4.1 9 6.7 9c.4-1.8 1.8-3.2 3.7-3.8 1.9-.5 3.9-.2 5.4 1s2.2 3 1.9 4.8h1a3.5 3.5 0 0 1 0 7z"/></svg></span><span id="timerStatusText">Surveillance active</span></span></div><div class="row"><span>Aliment</span><b id="foodName">---</b></div><div class="row"><span>Durée totale</span><b id="smokeTotal">---</b></div><div class="row"><span>Temps écoulé</span><b id="smokeElapsed">---</b></div><div class="row"><span>Temps restant</span><b id="smokeRemaining">---</b></div><div class="progress"><div id="smokeTimerBar" class="bar"></div></div></div>
+<div class="card"><div class="title">Surveillance de la fumée</div><div class="row"><span>Niveau de fumée</span><b id="mq2">---</b></div><div class="row"><span>Seuil minimum</span><b id="threshold">---</b></div><div class="progress"><div id="smokeBar" class="bar"></div></div><div class="smoke-scale"><div class="smoke-scale-track"></div><div id="smokeScaleMarker" class="smoke-scale-marker" aria-label="Position du niveau de fumée"></div><div class="smoke-scale-labels"><span id="smokeLowLabel">Insuffisant<br>(&lt; seuil − 15 %)</span><span id="smokeNearLabel">Proche<br>(seuil − 15 % à seuil)</span><span id="smokeGoodLabel">Suffisant<br>(≥ seuil)</span></div></div><div class="muted"><span id="variation">--</span> % par rapport au seuil.</div><button class="btn secondary" type="button" onclick="resetThreshold()">Redéfinir le seuil</button></div>
 <div class="card"><div class="title">État des équipements</div><div class="row"><span>Sonde de température</span><span id="dsStatus" class="tag">---</span></div><div class="row"><span>Capteur de fumée</span><span id="mqStatus" class="tag">---</span></div><div class="row"><span>Réseau</span><span id="wifiStatus" class="tag">---</span></div></div>
 <div class="card"><button id="stopMonitoringButton" class="btn danger" type="button" onclick="stopMonitoring()">Stopper la surveillance</button></div></div>
 <div id="technicalPanel" class="hidden"><div class="card"><details id="technicalDetails"><summary class="title">Détails techniques</summary><div class="row"><span>État du système</span><b id="technicalState">---</b></div><div class="row"><span>Valeur ADC MQ-2</span><b id="technicalMQ2">---</b></div><div class="row"><span>Seuil minimum</span><b id="technicalThreshold">---</b></div><div class="technical-setting"><label for="smokeMarginInput">Marge « proche du seuil » (%)</label><input id="smokeMarginInput" class="technical-input" type="number" min="1" max="50" step="1" value="15"></div><button class="btn secondary" onclick="saveSmokeMargin()">Enregistrer la marge</button><div class="muted">Valeur autorisée : 1 à 50 %. Elle est conservée en mémoire après redémarrage.</div><div class="row"><span>Moyenne calibration</span><b id="technicalAverage">---</b></div><div class="row"><span>Mesures calibration</span><b id="technicalSamples">---</b></div><div class="row"><span>Température air (DHT22)</span><b id="technicalAirTemp">---</b></div><div class="row"><span>Humidité (DHT22)</span><b id="technicalHumidity">---</b></div><div class="row"><span>Valeur DS18B20</span><b id="technicalTemperature">---</b></div><div class="technical-setting"><label for="dsOffsetInput">Offset DS18B20 (°C)</label><input id="dsOffsetInput" class="technical-input" type="number" min="-10" max="10" step="0.1" value="0" oninput="this.dataset.edit=1"></div><button class="btn secondary" onclick="saveDsOffset()">Enregistrer l’offset</button><div class="muted">De −10 à +10 °C, ajouté à la mesure. Conservé après redémarrage.</div><div class="row"><span>Erreurs DS18B20</span><b id="dsErrors">0</b></div><div class="row"><span>Uptime NodeMCU</span><b id="uptime">---</b></div><div class="row"><span>Réseau</span><b id="technicalNetwork">---</b></div><div class="row"><span>Adresse IP</span><b id="technicalIP">---</b></div><button class="btn secondary" onclick="if(confirm('Relancer le conditionnement MQ-2 de 24 h depuis zéro ? Le seuil actuel et les identifiants Wi-Fi seront conservés, mais la session de fumage en cours sera arrêtée.'))post('/preheat/restart')">Relancer le conditionnement 24 h</button><a class="btn secondary" style="text-decoration:none" href="/wifi">Configurer le Wi-Fi</a></details></div></div>
@@ -1430,9 +1448,11 @@ function toggleTechnicalDetails(){let p=el('technicalPanel'),b=el('technicalTogg
 function stopMonitoring(){if(Number(el('smokeRemaining').dataset.remaining||0)===0){post('/food/back');return}if(confirm('Arrêter la surveillance et revenir au choix de l’aliment ? Le minuteur sera réinitialisé.'))post('/food/back')}
 function el(id){return document.getElementById(id)}function show(id,on){el(id).classList.toggle('hidden',!on)}function txt(id,v){el(id).textContent=v}function tag(id,v,c){txt(id,v);el(id).className='tag '+(c||'')}
 function fmt(ms){let s=Math.floor(ms/1000),h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return h+' h '+m+' min'}
+function fmtS(ms){return fmt(ms)+' '+Math.floor(ms/1000)%60+' s'}
 function smokePosition(value,threshold,margin){if(threshold<=0)return 0;let lower=threshold*(1-margin/100),upper=threshold*(1+margin/100);if(value<lower)return Math.max(0,Math.min(33.333,value/lower*33.333));if(value<threshold)return 33.333+Math.min(33.333,(value-lower)/(threshold-lower)*33.333);return 66.666+Math.min(33.334,(value-threshold)/(upper-threshold)*33.334)}
 async function saveSmokeMargin(){let v=parseInt(el('smokeMarginInput').value,10);if(!Number.isFinite(v)||v<1||v>50){alert('La marge doit être comprise entre 1 et 50 %.');return}await post('/smoke/margin','margin='+v)}
 async function saveDsOffset(){let i=el('dsOffsetInput'),v=parseFloat(i.value);if(!Number.isFinite(v)||v<-10||v>10){alert('L’offset doit être compris entre -10 et +10 °C.');return}await post('/ds18b20/offset','offset='+v);delete i.dataset.edit;await refresh()}
+async function resetThreshold(){if(confirm('Souhaitez-vous redéfinir le seuil de fumée en vous basant sur le niveau actuel ?'))await post('/smoke/threshold')}
 async function post(url,body=''){try{await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});await refresh()}catch(e){alert('Communication impossible avec le fumoir.')}}
 async function loadFoods(){try{let response=await fetch('/foods');catalog=await response.json();show('foodCatalogStatus',response.headers.get('X-Food-Catalog-Updated')==='1');renderGroups()}catch(e){show('foodCatalogStatus',false);txt('groups','Catalogue indisponible')}}
 function renderGroups(){let root=el('groups');root.innerHTML='';catalog.cold_smoker.forEach((g,i)=>{let b=document.createElement('button');b.className='foodcard'+(i===groupSelected?' selected':'');b.innerHTML='<div style="display:flex;align-items:center;gap:10px"><div class="foodicon">'+g.icon+'</div><div class="foodname">'+g.name+'</div></div><small class="food-duration">'+g.foods.length+' aliment(s)</small>';b.onclick=()=>selectGroup(i);root.appendChild(b)})}
@@ -1464,7 +1484,7 @@ if(d.stateCode===4){
   tag('dsStatus',d.temperatureOK?'OK':(d.temperatureAvailable?'Dernière valeur connue':'Défaut'),d.temperatureOK?'green':'red');
   tag('mqStatus',d.mqFault?'Défaut':'OK',d.mqFault?'red':'green');
   let p=smokePosition(d.mq2,d.threshold,smokeMargin);el('smokeBar').style.width=p+'%';el('smokeBar').className='bar '+(smokeColor==='red'?'red':(smokeColor==='orange'?'orange':''));el('smokeScaleMarker').style.left=p+'%';
-  txt('variation',d.variation.toFixed(1));txt('foodName',d.foodLabel||'---');txt('smokeTotal',fmt(d.smokingTotal));txt('smokeRemaining',fmt(d.smokingRemaining));el('smokeTimerBar').style.width=(d.smokingTotal?100*(d.smokingTotal-d.smokingRemaining)/d.smokingTotal:0)+'%';
+  txt('variation',d.variation.toFixed(1));txt('foodName',d.foodLabel||'---');txt('smokeTotal',fmtS(d.smokingTotal));txt('smokeElapsed',fmtS(d.smokingElapsed));txt('smokeRemaining',fmtS(d.smokingRemaining));el('smokeTimerBar').style.width=(d.smokingTotal?100*(d.smokingTotal-d.smokingRemaining)/d.smokingTotal:0)+'%';
   let timerLabel=d.smokingRemaining===0?'Temps de fumage atteint':(d.smokingPaused?'En pause, fumée insuffisante':'Fumage en cours...');
   let timerColor=d.smokingRemaining===0?'blue':(d.smokingPaused?'':'green');
   el('timerStatus').className='tag status-pill '+timerColor;txt('timerStatusText',timerLabel);let timerIcon=d.smokingRemaining===0?'<svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9 12l2 2 4-4"/></svg>':(d.smokingPaused?'<svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>':'<svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.7 18C4.1 18 2 16 2 13.5S4.1 9 6.7 9c.4-1.8 1.8-3.2 3.7-3.8 1.9-.5 3.9-.2 5.4 1s2.2 3 1.9 4.8h1a3.5 3.5 0 0 1 0 7z"/></svg>');el('timerStatus').querySelector('.status-icon').innerHTML=timerIcon;el('smokeRemaining').dataset.remaining=d.smokingRemaining;let stopButton=el('stopMonitoringButton');if(d.smokingRemaining===0){txt('stopMonitoringButton','Retour');stopButton.className='btn secondary';}else{txt('stopMonitoringButton','Stopper la surveillance');stopButton.className='btn danger';}
@@ -1473,7 +1493,7 @@ if(d.stateCode===4){
 txt('lastUpdate','· '+new Date().toLocaleTimeString())}
 function fmtUptime(ms){let s=Math.floor((ms||0)/1000),d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60),sec=s%60;return (d?d+' j ':'')+h+' h '+m+' min '+sec+' s'}
 async function refresh(){try{let d=await (await fetch('/data')).json();update(d)}catch(e){txt('lastUpdate','· Déconnecté')}}
-loadFoods();refresh();setInterval(refresh,2000);
+loadFoods();refresh();setInterval(refresh,1000);
 </script></body></html>
 )rawliteral";
 
@@ -1645,6 +1665,7 @@ void handleData() {
   json += "\"smokingActive\":" + String(smokingActive ? "true":"false") + ",";
   json += "\"smokingPaused\":" + String(smokingPaused ? "true":"false") + ",";
   json += "\"smokingRemaining\":" + String(smokingRemainingMs) + ",";
+  json += "\"smokingElapsed\":" + String(smokingElapsedMs) + ",";
   json += "\"smokingTotal\":" + String(smokingTotalMs) + ",";
   json += "\"foodLabel\":\"" + String(selectedFoodLabel) + "\"}";
   server.send(200, "application/json", json);
@@ -1854,6 +1875,19 @@ void handleSmokeMargin() {
   Serial.printf("[MQ-2] Marge de proximité réglée à %u %%\n", smokeProximityPercent);
 }
 
+void handleThresholdReset() {
+  if (systemState != MONITORING) { server.send(409, "text/plain", "Surveillance inactive"); return; }
+  int level = analogRead(PIN_MQ2);
+  if (level <= MQ2_ADC_MIN || level >= MQ2_ADC_MAX) { server.send(409, "text/plain", "Capteur de fumee en defaut"); return; }
+  smokeThreshold = max(1, (int)round(level * 0.95)); // 5 % sous le niveau actuel
+  mq2Raw = level;
+  lastMQ2Read = millis() - MQ2_INTERVAL_MS; // recalcul immediat
+  updateMQ2();
+  saveEEPROM();
+  server.send(200, "text/plain", "Seuil redefini");
+  Serial.printf("[MQ-2] Seuil redefini a %d (niveau %d)\n", smokeThreshold, level);
+}
+
 void handleDsOffset() {
   if (!server.hasArg("offset")) { server.send(400, "text/plain", "Offset manquant"); return; }
   float value = server.arg("offset").toFloat();
@@ -1885,6 +1919,7 @@ void configureWebServer() {
   server.on("/calibrate/cancel", HTTP_POST, handleCalibrationCancel);
   server.on("/forgetwifi", HTTP_POST, handleForgetWiFi);
   server.on("/smoke/margin", HTTP_POST, handleSmokeMargin);
+  server.on("/smoke/threshold", HTTP_POST, handleThresholdReset);
   server.on("/ds18b20/offset", HTTP_POST, handleDsOffset);
 
   server.on(
